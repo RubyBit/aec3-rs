@@ -61,6 +61,8 @@ APIs.
   reference counterpart and was not read anywhere.
 - Breaking: `BlockDelayBuffer::new` takes the number of channels as its first
   argument, as the reference does.
+- `crossbeam-channel` is now a dev-dependency. Only the examples use it, so the
+  library no longer pulls it in.
 - Breaking: `ThreeBandFilterBank` is the reference's current implementation:
   10 polyphase filters with exact DCT constants and a fixed 480-sample frame.
   `ThreeBandFilterBank::new()` no longer takes a length, and
