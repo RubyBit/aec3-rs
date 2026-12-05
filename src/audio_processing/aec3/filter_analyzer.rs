@@ -311,6 +311,20 @@ mod tests {
             analyzer.filter_length_blocks()
         );
     }
+
+    // Port of FilterAnalyzer.FilterResize.
+    #[test]
+    fn filter_resize() {
+        let c = EchoCanceller3Config::default();
+        let mut filter = vec![0.0f32; 65];
+        for num_capture_channels in [1usize, 2, 4] {
+            let mut fa = FilterAnalyzer::new(&c, num_capture_channels);
+            fa.set_region_to_analyze(filter.len());
+            fa.set_region_to_analyze(filter.len());
+            filter.resize(32, 0.0);
+            fa.set_region_to_analyze(filter.len());
+        }
+    }
 }
 
 impl ConsistentFilterDetector {

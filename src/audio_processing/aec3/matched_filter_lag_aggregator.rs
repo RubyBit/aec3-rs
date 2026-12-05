@@ -338,4 +338,52 @@ mod tests {
             PRE_ECHO_LAG - headroom
         );
     }
+
+    // Port of MatchedFilterLagAggregator.
+    // DISABLED_LagEstimateUpdatesRequiredForAggregatedLag. As written upstream
+    // the two expectations contradict each other (the second dereferences the
+    // aggregate the first requires to be empty).
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    fn lag_estimate_updates_required_for_aggregated_lag() {
+        const LAG: usize = 5;
+        let config = EchoCanceller3Config::default();
+        let mut aggregator =
+            MatchedFilterLagAggregator::new(ApmDataDumper::new_unique(), LAG, &config.delay);
+        for _ in 0..NUM_LAGS_BEFORE_DETECTION * 10 {
+            let aggregated_lag = aggregator.aggregate(Some(LagEstimate::new(LAG, LAG)));
+            assert!(aggregated_lag.is_none());
+            assert_eq!(
+                LAG,
+                aggregated_lag.expect("dereferenced upstream").delay
+            );
+        }
+    }
+
+    // Port of MatchedFilterLagAggregator.DISABLED_PersistentAggregatedLag.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    fn persistent_aggregated_lag() {
+        const LAG1: usize = 5;
+        const LAG2: usize = 10;
+        let config = EchoCanceller3Config::default();
+        let mut aggregator = MatchedFilterLagAggregator::new(
+            ApmDataDumper::new_unique(),
+            LAG1.max(LAG2),
+            &config.delay,
+        );
+        let mut aggregated_lag = None;
+        for _ in 0..NUM_LAGS_BEFORE_DETECTION {
+            aggregated_lag = aggregator.aggregate(Some(LagEstimate::new(LAG1, LAG1)));
+        }
+        let aggregated = aggregated_lag.expect("a delay should be reported");
+        assert_eq!(LAG1, aggregated.delay);
+
+        for _ in 0..NUM_LAGS_BEFORE_DETECTION * 40 {
+            let aggregated = aggregator
+                .aggregate(Some(LagEstimate::new(LAG2, LAG2)))
+                .expect("a delay should be reported");
+            assert_eq!(LAG1, aggregated.delay);
+        }
+    }
 }

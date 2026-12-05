@@ -260,7 +260,7 @@ mod tests {
     fn verify_erle_increase_and_hold() {
         let k_num_bands = num_bands_for_rate(K_SAMPLE_RATE_HZ);
         for &num_render_channels in &[1, 2, 4, 8] {
-            for &num_capture_channels in &[1, 2, 4] {
+            for &num_capture_channels in &[1, 2, 8] {
                 let mut x2 = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
                 let mut e2 = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels];
                 let mut y2 = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels];
@@ -350,7 +350,7 @@ mod tests {
     fn verify_erle_tracking_on_onsets() {
         let k_num_bands = num_bands_for_rate(K_SAMPLE_RATE_HZ);
         for &num_render_channels in &[1, 2, 4, 8] {
-            for &num_capture_channels in &[1, 2, 4] {
+            for &num_capture_channels in &[1, 2, 8] {
                 let mut x2 = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
                 let mut e2 = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels];
                 let mut y2 = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels];

@@ -4,35 +4,44 @@ use crate::graph::{
     NodeFactory, NodeId, NodeRunner, NodeSpec, OutPort, OutputOptions, ProcessCtx, SchedulePlan,
 };
 
-use super::audio::{AudioChunk, AudioFormat};
-use super::util::{ChunkIo, internal_sample_rate, validate_audio_format};
+use super::audio::{SplitAudio, SplitFormat};
+use super::util::{SplitIo, validate_split_format};
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoiseSuppressorNode {
     node_id: NodeId,
-    pub audio_in: crate::graph::InPort<AudioChunk>,
-    pub analysis_in: Option<crate::graph::InPort<AudioChunk>>,
-    pub audio_out: OutPort<AudioChunk>,
+    pub audio_in: crate::graph::InPort<SplitAudio>,
+    /// Audio to estimate the noise from, when enabled with
+    /// [`NoiseSuppressorNodeBuilder::with_analysis_input`]. Matched to
+    /// `audio_in` by sequence number; without a match the node analyses
+    /// `audio_in` itself.
+    pub analysis_in: Option<crate::graph::InPort<SplitAudio>>,
+    pub audio_out: OutPort<SplitAudio>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoiseSuppressorNodeBuilder {
-    format: AudioFormat,
-    with_analysis_input: bool,
+    format: SplitFormat,
+    analysis_format: Option<SplitFormat>,
     config: NsConfig,
 }
 
-pub fn builder(format: AudioFormat) -> NoiseSuppressorNodeBuilder {
+/// Starts a noise suppression node working on band-split audio in `format`.
+pub fn builder(format: SplitFormat) -> NoiseSuppressorNodeBuilder {
     NoiseSuppressorNodeBuilder {
         format,
-        with_analysis_input: false,
+        analysis_format: None,
         config: NsConfig::default(),
     }
 }
 
 impl NoiseSuppressorNodeBuilder {
-    pub fn with_analysis_input(mut self, enable: bool) -> Self {
-        self.with_analysis_input = enable;
+    /// Adds an `analysis_in` port taking `format` audio. The reference
+    /// analyses the capture before echo removal, or the AEC3 linear output
+    /// when `NsConfig::analyze_linear_aec_output_when_available` is set, and
+    /// suppresses the capture after echo removal.
+    pub fn with_analysis_input(mut self, format: SplitFormat) -> Self {
+        self.analysis_format = Some(format);
         self
     }
 
@@ -56,11 +65,19 @@ impl NodeSpec for NoiseSuppressorNodeBuilder {
     type Handles = NoiseSuppressorNode;
 
     fn register(self, graph: &mut GraphBuilder) -> GraphResult<Self::Handles> {
-        validate_audio_format(self.format, "NoiseSuppressorNode")?;
+        validate_split_format(self.format, "NoiseSuppressorNode")?;
+        if let Some(analysis_format) = self.analysis_format {
+            validate_split_format(analysis_format, "NoiseSuppressorNode(analysis)")?;
+            if analysis_format.channels != self.format.channels {
+                return Err(crate::graph::GraphError::NodeError(format!(
+                    "NoiseSuppressorNode analysis input has {} channels, audio has {}",
+                    analysis_format.channels, self.format.channels
+                )));
+            }
+        }
 
-        let analysis_format = AudioFormat::ten_ms(16_000, self.format.channels);
         let node = graph.new_node("noise_suppressor");
-        let audio_in = graph.register_input::<AudioChunk>(
+        let audio_in = graph.register_input::<SplitAudio>(
             node,
             "audio_in",
             InputOptions {
@@ -68,8 +85,8 @@ impl NodeSpec for NoiseSuppressorNodeBuilder {
                 ..InputOptions::default()
             },
         );
-        let analysis_in = self.with_analysis_input.then(|| {
-            graph.register_input::<AudioChunk>(
+        let analysis_in = self.analysis_format.map(|analysis_format| {
+            graph.register_input::<SplitAudio>(
                 node,
                 "analysis_in",
                 InputOptions {
@@ -78,7 +95,7 @@ impl NodeSpec for NoiseSuppressorNodeBuilder {
                 },
             )
         });
-        let audio_out = graph.register_output::<AudioChunk>(
+        let audio_out = graph.register_output::<SplitAudio>(
             node,
             "audio_out",
             OutputOptions {
@@ -106,7 +123,7 @@ impl NodeSpec for NoiseSuppressorNodeBuilder {
             schedule,
             Box::new(NoiseSuppressorFactory {
                 format: self.format,
-                analysis_format,
+                analysis_format: self.analysis_format,
                 config: self.config,
                 audio_in,
                 analysis_in,
@@ -124,12 +141,12 @@ impl NodeSpec for NoiseSuppressorNodeBuilder {
 }
 
 struct NoiseSuppressorFactory {
-    format: AudioFormat,
-    analysis_format: AudioFormat,
+    format: SplitFormat,
+    analysis_format: Option<SplitFormat>,
     config: NsConfig,
-    audio_in: crate::graph::InPort<AudioChunk>,
-    analysis_in: Option<crate::graph::InPort<AudioChunk>>,
-    audio_out: OutPort<AudioChunk>,
+    audio_in: crate::graph::InPort<SplitAudio>,
+    analysis_in: Option<crate::graph::InPort<SplitAudio>>,
+    audio_out: OutPort<SplitAudio>,
 }
 
 impl NodeFactory for NoiseSuppressorFactory {
@@ -137,7 +154,7 @@ impl NodeFactory for NoiseSuppressorFactory {
         self: Box<Self>,
         _ctx: &mut crate::graph::BuildCtx,
     ) -> GraphResult<Box<dyn NodeRunner>> {
-        let internal_rate = internal_sample_rate(self.format, None);
+        let internal_rate = self.format.sample_rate_hz as usize;
         Ok(Box::new(NoiseSuppressorRunner {
             config: self.config,
             sample_rate_hz: internal_rate,
@@ -145,10 +162,8 @@ impl NodeFactory for NoiseSuppressorFactory {
             audio_in: self.audio_in,
             analysis_in: self.analysis_in,
             audio_out: self.audio_out,
-            io: ChunkIo::new(self.format, internal_rate),
-            analysis_io: self
-                .analysis_in
-                .map(|_| ChunkIo::new(self.analysis_format, 16_000)),
+            io: SplitIo::new(self.format),
+            analysis_io: self.analysis_format.map(SplitIo::new),
             suppressor: NoiseSuppressor::new(
                 self.config,
                 internal_rate,
@@ -162,11 +177,11 @@ struct NoiseSuppressorRunner {
     config: NsConfig,
     sample_rate_hz: usize,
     num_channels: usize,
-    audio_in: crate::graph::InPort<AudioChunk>,
-    analysis_in: Option<crate::graph::InPort<AudioChunk>>,
-    audio_out: OutPort<AudioChunk>,
-    io: ChunkIo,
-    analysis_io: Option<ChunkIo>,
+    audio_in: crate::graph::InPort<SplitAudio>,
+    analysis_in: Option<crate::graph::InPort<SplitAudio>>,
+    audio_out: OutPort<SplitAudio>,
+    io: SplitIo,
+    analysis_io: Option<SplitIo>,
     suppressor: NoiseSuppressor,
 }
 
@@ -197,16 +212,13 @@ impl NodeRunner for NoiseSuppressorRunner {
             }
         }
 
-        self.io
-            .load_chunk(packet.payload(), "NoiseSuppressorNode")?;
-        self.io.audio_buffer_mut().split_into_frequency_bands();
+        self.io.load(packet.payload(), "NoiseSuppressorNode")?;
 
         if let (Some(analysis_port), Some(analysis_io)) =
             (self.analysis_in, self.analysis_io.as_mut())
         {
             if let Some(analysis_packet) = ctx.take(analysis_port)? {
-                analysis_io.load_chunk(analysis_packet.payload(), "NoiseSuppressorNode")?;
-                analysis_io.audio_buffer_mut().split_into_frequency_bands();
+                analysis_io.load(analysis_packet.payload(), "NoiseSuppressorNode(analysis)")?;
                 self.suppressor.analyze(analysis_io.audio_buffer());
             } else {
                 self.suppressor.analyze(self.io.audio_buffer());
@@ -216,8 +228,7 @@ impl NodeRunner for NoiseSuppressorRunner {
         }
 
         self.suppressor.process(self.io.audio_buffer_mut());
-        self.io.audio_buffer_mut().merge_frequency_bands();
-        self.io.store_chunk(packet.payload_mut())?;
+        self.io.store_bands(packet.payload_mut());
         ctx.emit_handle(self.audio_out, packet)
     }
 }

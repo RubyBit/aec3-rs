@@ -44,8 +44,12 @@ impl SplittingFilter {
         if num_bands == 2 {
             two_band_states = (0..num_channels).map(|_| TwoBandStates::new()).collect();
         } else {
+            assert_eq!(
+                num_frames,
+                crate::audio_processing::three_band_filter_bank::FULL_BAND_SIZE
+            );
             three_band_filter_banks = (0..num_channels)
-                .map(|_| ThreeBandFilterBank::new(num_frames))
+                .map(|_| ThreeBandFilterBank::new())
                 .collect();
         }
         Self {
@@ -295,5 +299,102 @@ fn sat_w32_to_w16(value: i32) -> i16 {
         i16::MIN
     } else {
         value as i16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLES_PER_16KHZ_CHANNEL: usize = 160;
+    const SAMPLES_PER_48KHZ_CHANNEL: usize = 480;
+
+    // Generates a signal from presence or absence of sine waves of different
+    // frequencies.
+    // Splits into 3 bands and checks their presence or absence.
+    // Recombines the bands.
+    // Calculates the delay.
+    // Checks that the cross correlation of input and output is high enough at
+    // the calculated delay.
+    #[test]
+    fn splits_into_three_bands_and_reconstructs() {
+        const CHANNELS: usize = 1;
+        const SAMPLE_RATE_HZ: usize = 48000;
+        const NUM_BANDS: usize = 3;
+        const FREQUENCIES_HZ: [usize; NUM_BANDS] = [1000, 12000, 18000];
+        const AMPLITUDE: f32 = 8192.0;
+        const CHUNKS: usize = 8;
+        let mut splitting_filter =
+            SplittingFilter::new(CHANNELS, NUM_BANDS, SAMPLES_PER_48KHZ_CHANNEL);
+        let mut in_data = ChannelBuffer::<f32>::new(SAMPLES_PER_48KHZ_CHANNEL, CHANNELS, NUM_BANDS);
+        let mut bands = ChannelBuffer::<f32>::new(SAMPLES_PER_48KHZ_CHANNEL, CHANNELS, NUM_BANDS);
+        let mut out_data =
+            ChannelBuffer::<f32>::new(SAMPLES_PER_48KHZ_CHANNEL, CHANNELS, NUM_BANDS);
+        for i in 0..CHUNKS {
+            // Input signal generation.
+            let mut is_present = [false; NUM_BANDS];
+            in_data.channel_mut(0).fill(0.0);
+            for j in 0..NUM_BANDS {
+                is_present[j] = i & (1 << j) != 0;
+                let amplitude = if is_present[j] { AMPLITUDE } else { 0.0 };
+                for (k, sample) in in_data.channel_mut(0).iter_mut().enumerate() {
+                    // Computed in double precision, like upstream.
+                    *sample = (*sample as f64
+                        + amplitude as f64
+                            * (2.0 * std::f64::consts::PI
+                                * FREQUENCIES_HZ[j] as f64
+                                * (i * SAMPLES_PER_48KHZ_CHANNEL + k) as f64
+                                / SAMPLE_RATE_HZ as f64)
+                                .sin()) as f32;
+                }
+            }
+            // Three band splitting filter.
+            splitting_filter.analysis(&in_data, &mut bands);
+            // Energy calculation.
+            let mut energy = [0.0f32; NUM_BANDS];
+            for j in 0..NUM_BANDS {
+                for &x in &bands.band(0, j)[..SAMPLES_PER_16KHZ_CHANNEL] {
+                    energy[j] += x * x;
+                }
+                energy[j] /= SAMPLES_PER_16KHZ_CHANNEL as f32;
+                if is_present[j] {
+                    assert!(
+                        energy[j] > AMPLITUDE * AMPLITUDE / 4.0,
+                        "chunk={i}, band={j}, energy={}",
+                        energy[j]
+                    );
+                } else {
+                    assert!(
+                        energy[j] < AMPLITUDE * AMPLITUDE / 4.0,
+                        "chunk={i}, band={j}, energy={}",
+                        energy[j]
+                    );
+                }
+            }
+            // Three band merge.
+            splitting_filter.synthesis(&bands, &mut out_data);
+            // Delay and cross correlation estimation.
+            let mut xcorr = 0.0f32;
+            let input = in_data.channel(0);
+            let output = out_data.channel(0);
+            for delay in 0..SAMPLES_PER_48KHZ_CHANNEL {
+                let mut tmpcorr = 0.0f32;
+                for j in delay..SAMPLES_PER_48KHZ_CHANNEL {
+                    tmpcorr += input[j - delay] * output[j];
+                }
+                tmpcorr /= SAMPLES_PER_48KHZ_CHANNEL as f32;
+                if tmpcorr > xcorr {
+                    xcorr = tmpcorr;
+                }
+            }
+            // High cross correlation check.
+            let any_present = is_present.iter().any(|&p| p);
+            if any_present {
+                assert!(
+                    xcorr > AMPLITUDE * AMPLITUDE / 4.0,
+                    "chunk={i}, xcorr={xcorr}"
+                );
+            }
+        }
     }
 }

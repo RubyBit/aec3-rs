@@ -239,10 +239,12 @@ impl EchoRemoverMetrics {
     }
 
     fn reset_metrics(&mut self) {
+        // The floor and the ceiling are sentinels: each starts at the opposite
+        // end of the range from the extreme it tracks.
         self.erl.fill(DbMetric::new(0.0, 10_000.0, 0.0));
         self.erl_time_domain = DbMetric::new(0.0, 10_000.0, 0.0);
-        self.erle.fill(DbMetric::new(0.0, 0.0, 1_000.0));
-        self.erle_time_domain = DbMetric::new(0.0, 0.0, 1_000.0);
+        self.erle.fill(DbMetric::new(0.0, 1_000.0, 0.0));
+        self.erle_time_domain = DbMetric::new(0.0, 1_000.0, 0.0);
         self.comfort_noise
             .fill(DbMetric::new(0.0, 100_000_000.0, 0.0));
         self.suppressor_gain.fill(DbMetric::new(0.0, 1.0, 0.0));
@@ -627,6 +629,49 @@ mod tests {
     }
 
     #[test]
+    fn echo_remover_metrics_erle_bounds_track_the_input() {
+        // A constant ERLE must report the same min, max and average. With the
+        // sentinels inverted, the floor stayed at 0 and the ceiling at 1000, so
+        // min and max were pinned to the ends of the reporting range.
+        let mut metrics = EchoRemoverMetrics::new();
+        let mut aec_state = TestAecState::new();
+        // 1/16 sums exactly, so the average is not off by float accumulation.
+        // The band reports negate, so this is 12 dB.
+        aec_state.erle = [0.0625; FFT_LENGTH_BY_2_PLUS_1];
+        aec_state.erle_log2 = 10.0;
+        let comfort_noise = [10.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        let suppressor_gain = [1.0f32; FFT_LENGTH_BY_2_PLUS_1];
+
+        // Two intervals, so the bounds are also checked after a reset.
+        for _ in 0..2 {
+            for _ in 0..METRICS_REPORTING_INTERVAL_BLOCKS {
+                metrics.update(&aec_state, &comfort_noise, &suppressor_gain);
+            }
+            assert!(metrics.metrics_reported());
+
+            let report = metrics.report();
+            for band in &report.erle_bands {
+                assert_eq!(
+                    BandMetricReport {
+                        average: 12,
+                        max: 12,
+                        min: 12
+                    },
+                    *band
+                );
+            }
+            assert_eq!(
+                TimeDomainMetricReport {
+                    value: 10,
+                    max: 10,
+                    min: 10
+                },
+                report.erle_time_domain
+            );
+        }
+    }
+
+    #[test]
     fn echo_remover_metrics_cycles_reporting() {
         let mut metrics = EchoRemoverMetrics::new();
         let aec_state = TestAecState::new();
@@ -640,6 +685,27 @@ mod tests {
             }
             metrics.update(&aec_state, &comfort_noise, &suppressor_gain);
             assert!(metrics.metrics_reported(), "iteration {j}");
+        }
+    }
+
+    // Upstream's `EchoRemoverMetrics.NormalUsage`, driven by a real `AecState`
+    // (`echo_remover_metrics_cycles_reporting` above uses a stub state).
+    #[test]
+    fn normal_usage() {
+        use crate::api::config::EchoCanceller3Config;
+        use crate::audio_processing::aec3::aec_state::AecState;
+
+        let mut metrics = EchoRemoverMetrics::new();
+        let aec_state = AecState::new(EchoCanceller3Config::default(), 1);
+        let comfort_noise_spectrum = [10.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        let suppressor_gain = [1.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        for _ in 0..3 {
+            for _ in 0..METRICS_REPORTING_INTERVAL_BLOCKS - 1 {
+                metrics.update(&aec_state, &comfort_noise_spectrum, &suppressor_gain);
+                assert!(!metrics.metrics_reported());
+            }
+            metrics.update(&aec_state, &comfort_noise_spectrum, &suppressor_gain);
+            assert!(metrics.metrics_reported());
         }
     }
 }

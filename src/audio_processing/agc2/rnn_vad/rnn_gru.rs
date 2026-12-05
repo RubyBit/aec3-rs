@@ -345,4 +345,58 @@ mod tests {
         gru.reset();
         assert!(gru.output().iter().all(|&x| x == 0.0));
     }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_gated_recurrent_layer() {
+        use crate::audio_processing::agc2::rnn_vad::test_data::create_gru_input_reader;
+        use crate::audio_processing::agc2::rnn_vad::weights::rnn_vad_weights::{
+            HIDDEN_LAYER_OUTPUT_SIZE, INPUT_LAYER_OUTPUT_SIZE, hidden_gru_bias,
+            hidden_gru_recurrent_weights, hidden_gru_weights,
+        };
+
+        for cpu_features in get_cpu_features_to_test() {
+            // Prefetch test data.
+            let mut reader = create_gru_input_reader();
+            let gru_input_sequence: Vec<f32> =
+                std::iter::from_fn(|| reader.read_value()).collect();
+
+            let mut gru = GatedRecurrentLayer::new(
+                INPUT_LAYER_OUTPUT_SIZE,
+                HIDDEN_LAYER_OUTPUT_SIZE,
+                hidden_gru_bias(),
+                hidden_gru_weights(),
+                hidden_gru_recurrent_weights(),
+                cpu_features,
+                "GRU",
+            );
+
+            let input_sequence = &gru_input_sequence[..];
+            assert_eq!(input_sequence.len() % INPUT_LAYER_OUTPUT_SIZE, 0);
+            let input_sequence_length = input_sequence.len() / INPUT_LAYER_OUTPUT_SIZE;
+
+            const NUM_TESTS: usize = 100;
+            let mut durations_us = Vec::with_capacity(NUM_TESTS);
+            for _ in 0..NUM_TESTS {
+                let start = std::time::Instant::now();
+                for i in 0..input_sequence_length {
+                    let input_size = gru.input_size();
+                    gru.compute_output(&input_sequence[i * input_size..(i + 1) * input_size]);
+                }
+                durations_us.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            // Same statistics as WebRTC's `test::PerformanceTimer`.
+            let n = durations_us.len() as f64;
+            let average = durations_us.iter().sum::<f64>() / n;
+            let variance = durations_us
+                .iter()
+                .map(|d| (d - average) * (d - average))
+                .sum::<f64>();
+            println!(
+                "CPU features: {cpu_features} | {} +/- {} ms",
+                average / 1000.0,
+                (variance / n).sqrt() / 1000.0
+            );
+        }
+    }
 }

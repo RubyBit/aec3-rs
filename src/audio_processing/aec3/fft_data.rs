@@ -176,4 +176,131 @@ mod tests {
             assert_eq!(scalar, actual, "optimization={optimization:?}");
         }
     }
+
+    /// The `FftData` used by the upstream tests: `re[k] = k + 1`,
+    /// `im[k] = 2 * (k + 1)` with zero DC and Nyquist imaginary parts.
+    fn reference_fft_data() -> FftData {
+        let mut x = FftData::default();
+        for k in 0..x.re.len() {
+            x.re[k] = (k + 1) as f32;
+        }
+        let last = x.im.len() - 1;
+        x.im[0] = 0.0;
+        x.im[last] = 0.0;
+        for k in 1..last {
+            x.im[k] = 2.0 * (k + 1) as f32;
+        }
+        x
+    }
+
+    // Port of FftData.TestSse2Optimizations.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn sse2_spectrum_is_bitexact() {
+        use crate::audio_processing::aec3::aec3_common::detect_sse2;
+        if detect_sse2() {
+            let x = reference_fft_data();
+            let mut spectrum = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+            let mut spectrum_sse2 = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+            x.spectrum(Aec3Optimization::None, &mut spectrum);
+            x.spectrum(Aec3Optimization::Sse2, &mut spectrum_sse2);
+            assert_eq!(spectrum, spectrum_sse2);
+        }
+    }
+
+    // Port of FftData.TestAvx2Optimizations.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_spectrum_is_bitexact() {
+        use crate::audio_processing::aec3::aec3_common::detect_avx2;
+        if detect_avx2() {
+            let x = reference_fft_data();
+            let mut spectrum = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+            let mut spectrum_avx2 = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+            x.spectrum(Aec3Optimization::None, &mut spectrum);
+            x.spectrum(Aec3Optimization::Avx2, &mut spectrum_avx2);
+            assert_eq!(spectrum, spectrum_avx2);
+        }
+    }
+
+    // Port of FftDataDeathTest.NonNullSpectrumOutput: an empty output span.
+    #[test]
+    #[should_panic]
+    fn spectrum_rejects_empty_output() {
+        FftData::default().spectrum(Aec3Optimization::None, &mut []);
+    }
+
+    #[test]
+    fn assign() {
+        let mut x = FftData::default();
+        let mut y = FftData::default();
+
+        x.re.fill(1.0);
+        x.im.fill(2.0);
+        y.assign(&x);
+        assert_eq!(x.re, y.re);
+        assert_eq!(0.0, y.im[0]);
+        assert_eq!(0.0, y.im[x.im.len() - 1]);
+        for k in 1..x.im.len() - 1 {
+            assert_eq!(x.im[k], y.im[k]);
+        }
+    }
+
+    #[test]
+    fn clear() {
+        let mut x_ref = FftData::default();
+        let mut x = FftData::default();
+
+        x_ref.re.fill(0.0);
+        x_ref.im.fill(0.0);
+
+        x.re.fill(1.0);
+        x.im.fill(2.0);
+        x.clear();
+
+        assert_eq!(x_ref.re, x.re);
+        assert_eq!(x_ref.im, x.im);
+    }
+
+    #[test]
+    fn spectrum() {
+        let x = reference_fft_data();
+        let mut spectrum = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        x.spectrum(Aec3Optimization::None, &mut spectrum);
+
+        let last = spectrum.len() - 1;
+        assert_eq!(x.re[0] * x.re[0], spectrum[0]);
+        assert_eq!(x.re[last] * x.re[last], spectrum[last]);
+        for (k, &spectrum_k) in spectrum.iter().enumerate().take(last).skip(1) {
+            assert_eq!(x.re[k] * x.re[k] + x.im[k] * x.im[k], spectrum_k);
+        }
+    }
+
+    #[test]
+    fn copy_to_packed_array() {
+        let x = reference_fft_data();
+        let mut x_packed = [0.0f32; FFT_LENGTH];
+
+        x.copy_to_packed_array(&mut x_packed);
+
+        assert_eq!(x.re[0], x_packed[0]);
+        assert_eq!(x.re[x.re.len() - 1], x_packed[1]);
+        for k in 1..x_packed.len() / 2 {
+            assert_eq!(x.re[k], x_packed[2 * k]);
+            assert_eq!(x.im[k], x_packed[2 * k + 1]);
+        }
+    }
+
+    #[test]
+    fn copy_from_packed_array() {
+        let x_ref = reference_fft_data();
+        let mut x = FftData::default();
+        let mut x_packed = [0.0f32; FFT_LENGTH];
+
+        x_ref.copy_to_packed_array(&mut x_packed);
+        x.copy_from_packed_array(&x_packed);
+
+        assert_eq!(x_ref.re, x.re);
+        assert_eq!(x_ref.im, x.im);
+    }
 }

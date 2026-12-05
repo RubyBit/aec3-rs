@@ -1,4 +1,3 @@
-use crate::audio_processing::audio_buffer::AudioBuffer;
 use crate::audio_processing::high_pass_filter::HighPassFilter;
 use crate::graph::{
     GraphBuilder, GraphResult, InputOptions, NodeControlState, NodeFactory, NodeId, NodeRunner,
@@ -95,7 +94,7 @@ impl NodeFactory for HighPassFactory {
             audio_out: self.audio_out,
             io: ChunkIo::new(self.format, internal_rate),
             scratch: (0..self.format.channels as usize)
-                .map(|_| vec![0.0; AudioBuffer::SPLIT_BAND_SIZE])
+                .map(|_| vec![0.0; internal_rate / 100])
                 .collect(),
             filter: HighPassFilter::new(internal_rate as i32, self.format.channels as usize),
         }))
@@ -127,18 +126,19 @@ impl NodeRunner for HighPassRunner {
             NodeControlState::Suspended => return Ok(()),
         }
 
+        // Full-band filtering at the processing rate, the reference's default
+        // (`HighPassFilter.apply_in_full_band`), so no band split is needed.
         self.io.load_chunk(packet.payload(), "HighPassNode")?;
-        self.io.audio_buffer_mut().split_into_frequency_bands();
         for (channel_index, slot) in self.scratch.iter_mut().enumerate() {
-            let src = self.io.audio_buffer().split_band(channel_index, 0);
-            slot[..src.len()].copy_from_slice(src);
+            slot.copy_from_slice(self.io.audio_buffer().channel(channel_index));
         }
         self.filter.process(&mut self.scratch);
         for (channel_index, slot) in self.scratch.iter().enumerate() {
-            let dst = self.io.audio_buffer_mut().split_band_mut(channel_index, 0);
-            dst.copy_from_slice(slot);
+            self.io
+                .audio_buffer_mut()
+                .channel_mut(channel_index)
+                .copy_from_slice(slot);
         }
-        self.io.audio_buffer_mut().merge_frequency_bands();
         self.io.store_chunk(packet.payload_mut())?;
         ctx.emit_handle(self.audio_out, packet)
     }

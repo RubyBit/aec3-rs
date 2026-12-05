@@ -218,16 +218,21 @@ impl InterpolatedGainCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio_processing::agc2::agc2_common::MAX_ABS_FLOAT_S16_VALUE;
+    use crate::audio_processing::agc2::agc2_common::{
+        INTERPOLATED_GAIN_CURVE_BEYOND_KNEE_POINTS, MAX_ABS_FLOAT_S16_VALUE,
+    };
     use crate::audio_processing::agc2::limiter_db_gain_curve::LimiterDbGainCurve;
 
     const LEVEL_EPSILON: f64 = 1e-2 * MAX_ABS_FLOAT_S16_VALUE as f64;
     const INTERPOLATED_GAIN_CURVE_TOLERANCE: f64 = 1.0 / 32768.0;
 
+    // Mirrors `test::LinSpace()`: the last point is exactly `r`.
     fn lin_space(l: f64, r: f64, num_points: usize) -> Vec<f64> {
         assert!(num_points >= 2);
         let step = (r - l) / (num_points as f64 - 1.0);
-        (0..num_points).map(|i| l + i as f64 * step).collect()
+        let mut points: Vec<f64> = (0..num_points).map(|i| l + i as f64 * step).collect();
+        points[num_points - 1] = r;
+        points
     }
 
     #[test]
@@ -235,7 +240,10 @@ mod tests {
         let mut igc = InterpolatedGainCurve::new();
 
         let limiter = LimiterDbGainCurve::new();
-        let levels = lin_space(LEVEL_EPSILON, limiter.max_input_level_linear() + 1.0, 500);
+        // `DbfsToFloatS16(limiter.max_input_level_db() + 1)`.
+        let max_level =
+            10.0f32.powf((limiter.max_input_level_db() as f32 + 1.0) / 20.0) * 32768.0;
+        let levels = lin_space(LEVEL_EPSILON, max_level as f64, 500);
         for level in levels {
             assert!(igc.look_up_gain_to_apply(level as f32) >= 0.0);
         }
@@ -403,5 +411,222 @@ mod tests {
         assert_eq!(0, stats.look_ups_knee_region);
         assert_eq!(0, stats.look_ups_limiter_region);
         assert_eq!(NUM_STEPS, stats.look_ups_saturation_region);
+    }
+
+    // Port of `test::ComputeInterpolatedGainCurveApproximationParams()`
+    // (`agc2/compute_interpolated_gain_curve.cc`), the offline tool that
+    // produced the `APPROXIMATION_PARAMS_*` tables.
+    struct InterpolatedParameters {
+        computed_approximation_params_x: [f32; INTERPOLATED_GAIN_CURVE_TOTAL_POINTS],
+        computed_approximation_params_m: [f32; INTERPOLATED_GAIN_CURVE_TOTAL_POINTS],
+        computed_approximation_params_q: [f32; INTERPOLATED_GAIN_CURVE_TOTAL_POINTS],
+    }
+
+    fn compute_linear_approximation_params(limiter: &LimiterDbGainCurve, x: f64) -> (f64, f64) {
+        let m = limiter.get_gain_first_derivative_linear(x);
+        let q = limiter.get_gain_linear(x) - m * x;
+        (m, q)
+    }
+
+    fn compute_area_under_piecewise_linear_approximation(
+        limiter: &LimiterDbGainCurve,
+        x0: f64,
+        x1: f64,
+    ) -> f64 {
+        assert!(x0 < x1);
+
+        // Linear approximation in x0 and x1.
+        let (m0, q0) = compute_linear_approximation_params(limiter, x0);
+        let (m1, q1) = compute_linear_approximation_params(limiter, x1);
+
+        // Intersection point between two adjacent linear pieces.
+        assert_ne!(m1, m0);
+        let x_split = (q0 - q1) / (m1 - m0);
+        assert!(x0 < x_split);
+        assert!(x_split < x1);
+
+        let area_under_linear_piece = |x_l: f64, x_r: f64, m: f64, q: f64| {
+            x_r * (m * x_r / 2.0 + q) - x_l * (m * x_l / 2.0 + q)
+        };
+        area_under_linear_piece(x0, x_split, m0, q0) + area_under_linear_piece(x_split, x1, m1, q1)
+    }
+
+    fn limiter_under_approximation_negative_error(
+        limiter: &LimiterDbGainCurve,
+        x0: f64,
+        x1: f64,
+    ) -> f64 {
+        let area_limiter = limiter.get_gain_integral_linear(x0, x1);
+        let area_interpolated_curve =
+            compute_area_under_piecewise_linear_approximation(limiter, x0, x1);
+        assert!(area_limiter >= area_interpolated_curve);
+        area_limiter - area_interpolated_curve
+    }
+
+    struct Interval {
+        x0: f64,
+        x1: f64,
+        error: f64,
+    }
+
+    impl Interval {
+        fn new(x0: f64, x1: f64, error: f64) -> Self {
+            assert!(x0 < x1);
+            Self { x0, x1, error }
+        }
+    }
+
+    impl PartialEq for Interval {
+        fn eq(&self, other: &Self) -> bool {
+            self.error == other.error
+        }
+    }
+
+    impl Eq for Interval {}
+
+    impl PartialOrd for Interval {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Interval {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.error.total_cmp(&other.error)
+        }
+    }
+
+    fn sample_limiter_region(limiter: &LimiterDbGainCurve) -> Vec<f64> {
+        let mut q = std::collections::BinaryHeap::new();
+        q.push(Interval::new(
+            limiter.limiter_start_linear(),
+            limiter.max_input_level_linear(),
+            limiter_under_approximation_negative_error(
+                limiter,
+                limiter.limiter_start_linear(),
+                limiter.max_input_level_linear(),
+            ),
+        ));
+
+        // Iteratively find points by halving the interval with greatest error.
+        while q.len() < INTERPOLATED_GAIN_CURVE_BEYOND_KNEE_POINTS {
+            let interval = q.pop().unwrap();
+            let x_split = (interval.x0 + interval.x1) / 2.0;
+            q.push(Interval::new(
+                interval.x0,
+                x_split,
+                limiter_under_approximation_negative_error(limiter, interval.x0, x_split),
+            ));
+            q.push(Interval::new(
+                x_split,
+                interval.x1,
+                limiter_under_approximation_negative_error(limiter, x_split, interval.x1),
+            ));
+        }
+
+        assert_eq!(q.len(), INTERPOLATED_GAIN_CURVE_BEYOND_KNEE_POINTS);
+        let mut samples: Vec<f64> = q.into_iter().map(|interval| interval.x1).collect();
+        samples.sort_by(f64::total_cmp);
+        samples
+    }
+
+    fn precompute_knee_approx_params(
+        limiter: &LimiterDbGainCurve,
+        parameters: &mut InterpolatedParameters,
+    ) {
+        let points = lin_space(
+            limiter.knee_start_linear(),
+            limiter.limiter_start_linear(),
+            INTERPOLATED_GAIN_CURVE_KNEE_POINTS - 1,
+        );
+
+        // Set the first two points. The second is computed to help with the
+        // beginning of the knee region, which has high curvature.
+        let x = &mut parameters.computed_approximation_params_x;
+        x[0] = points[0] as f32;
+        x[1] = ((points[0] + points[1]) / 2.0) as f32;
+        // Copy the remaining points.
+        for (dst, &src) in x[2..].iter_mut().zip(&points[1..]) {
+            *dst = src as f32;
+        }
+
+        // Compute (m, q) pairs for each linear piece y = mx + q.
+        for i in 0..INTERPOLATED_GAIN_CURVE_KNEE_POINTS - 1 {
+            let x0 = parameters.computed_approximation_params_x[i] as f64;
+            let x1 = parameters.computed_approximation_params_x[i + 1] as f64;
+            let y0 = limiter.get_gain_linear(x0);
+            let y1 = limiter.get_gain_linear(x1);
+            assert_ne!(x1, x0);
+            parameters.computed_approximation_params_m[i] = ((y1 - y0) / (x1 - x0)) as f32;
+            parameters.computed_approximation_params_q[i] =
+                (y0 - parameters.computed_approximation_params_m[i] as f64 * x0) as f32;
+        }
+    }
+
+    fn precompute_beyond_knee_approx_params(
+        limiter: &LimiterDbGainCurve,
+        parameters: &mut InterpolatedParameters,
+    ) {
+        // Find points on which the linear pieces are tangent to the gain curve.
+        let samples = sample_limiter_region(limiter);
+
+        // Parametrize each linear piece.
+        let (m, q) = compute_linear_approximation_params(
+            limiter,
+            parameters.computed_approximation_params_x[INTERPOLATED_GAIN_CURVE_KNEE_POINTS - 1]
+                as f64,
+        );
+        parameters.computed_approximation_params_m[INTERPOLATED_GAIN_CURVE_KNEE_POINTS - 1] =
+            m as f32;
+        parameters.computed_approximation_params_q[INTERPOLATED_GAIN_CURVE_KNEE_POINTS - 1] =
+            q as f32;
+        for (i, &sample) in samples.iter().enumerate() {
+            let (m, q) = compute_linear_approximation_params(limiter, sample);
+            parameters.computed_approximation_params_m[i + INTERPOLATED_GAIN_CURVE_KNEE_POINTS] =
+                m as f32;
+            parameters.computed_approximation_params_q[i + INTERPOLATED_GAIN_CURVE_KNEE_POINTS] =
+                q as f32;
+        }
+
+        // Find the point of intersection between adjacent linear pieces. They
+        // will be used as boundaries between adjacent linear pieces.
+        for i in INTERPOLATED_GAIN_CURVE_KNEE_POINTS..INTERPOLATED_GAIN_CURVE_TOTAL_POINTS {
+            let m = &parameters.computed_approximation_params_m;
+            let q = &parameters.computed_approximation_params_q;
+            assert_ne!(m[i], m[i - 1]);
+            // Formula: (q0 - q1) / (m1 - m0).
+            parameters.computed_approximation_params_x[i] = (q[i - 1] - q[i]) / (m[i] - m[i - 1]);
+        }
+    }
+
+    fn compute_interpolated_gain_curve_approximation_params() -> InterpolatedParameters {
+        let mut parameters = InterpolatedParameters {
+            computed_approximation_params_x: [0.0; INTERPOLATED_GAIN_CURVE_TOTAL_POINTS],
+            computed_approximation_params_m: [0.0; INTERPOLATED_GAIN_CURVE_TOTAL_POINTS],
+            computed_approximation_params_q: [0.0; INTERPOLATED_GAIN_CURVE_TOTAL_POINTS],
+        };
+        let limiter = LimiterDbGainCurve::new();
+        precompute_knee_approx_params(&limiter, &mut parameters);
+        precompute_beyond_knee_approx_params(&limiter, &mut parameters);
+        parameters
+    }
+
+    #[test]
+    fn check_approximation_params() {
+        let parameters = compute_interpolated_gain_curve_approximation_params();
+
+        for i in 0..INTERPOLATED_GAIN_CURVE_TOTAL_POINTS {
+            // The tolerance levels are chosen to account for deviations due
+            // to computing with single precision floating point numbers.
+            let x = InterpolatedGainCurve::APPROXIMATION_PARAMS_X[i];
+            let m = InterpolatedGainCurve::APPROXIMATION_PARAMS_M[i];
+            let q = InterpolatedGainCurve::APPROXIMATION_PARAMS_Q[i];
+            let computed_x = parameters.computed_approximation_params_x[i];
+            let computed_m = parameters.computed_approximation_params_m[i];
+            let computed_q = parameters.computed_approximation_params_q[i];
+            assert!((x - computed_x).abs() <= 0.9, "x[{i}]: {x} vs {computed_x}");
+            assert!((m - computed_m).abs() <= 0.00001, "m[{i}]: {m} vs {computed_m}");
+            assert!((q - computed_q).abs() <= 0.001, "q[{i}]: {q} vs {computed_q}");
+        }
     }
 }

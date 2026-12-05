@@ -11,7 +11,6 @@ pub mod logging;
 pub mod ns;
 pub mod post_filter;
 pub mod resampler;
-pub mod sparse_fir_filter;
 pub mod splitting_filter;
 pub mod stream_config;
 pub mod three_band_filter_bank;

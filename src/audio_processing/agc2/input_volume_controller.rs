@@ -21,7 +21,6 @@ pub struct Config {
     pub clipped_wait_frames: i32,
     pub enable_clipping_predictor: bool,
     pub target_range_max_dbfs: i32,
-    pub target_range_experimental_max_dbfs: i32,
     pub target_range_min_dbfs: i32,
     pub update_input_volume_wait_frames: i32,
     pub speech_probability_threshold: f32,
@@ -37,8 +36,7 @@ impl Default for Config {
             clipped_ratio_threshold: 0.1,
             clipped_wait_frames: 300,
             enable_clipping_predictor: true,
-            target_range_max_dbfs: -30,
-            target_range_experimental_max_dbfs: -12,
+            target_range_max_dbfs: -12,
             target_range_min_dbfs: -50,
             update_input_volume_wait_frames: 100,
             speech_probability_threshold: 0.7,
@@ -593,7 +591,6 @@ mod tests {
             clipped_wait_frames: 300,
             enable_clipping_predictor: false,
             target_range_max_dbfs: -18,
-            target_range_experimental_max_dbfs: -12,
             target_range_min_dbfs: -30,
             update_input_volume_wait_frames: 0,
             speech_probability_threshold: 0.5,
@@ -2756,5 +2753,555 @@ mod tests {
 
         assert_eq!(volume_1, INITIAL_LEVEL - 4 * 15);
         assert_eq!(volume_2, INITIAL_LEVEL - 2 * 15);
+    }
+
+    const CLIPPED_LEVEL_STEP: i32 = 15;
+    const CLIPPED_RATIO_THRESHOLD: f32 = 0.1;
+    const CLIPPED_WAIT_FRAMES: i32 = 300;
+    const SPEECH_RATIO_THRESHOLD: f32 = 0.8;
+
+    // `InputVolumeController::Config{}` as defaulted upstream.
+    fn upstream_default_config() -> Config {
+        Config::default()
+    }
+
+    // Mirrors upstream's `CreateInputVolumeController()`.
+    fn create_input_volume_controller(
+        clipped_level_step: i32,
+        clipped_ratio_threshold: f32,
+        clipped_wait_frames: i32,
+        enable_clipping_predictor: bool,
+        update_input_volume_wait_frames: i32,
+    ) -> InputVolumeController {
+        let config = Config {
+            min_input_volume: 20,
+            clipped_level_min: 165,
+            clipped_level_step,
+            clipped_ratio_threshold,
+            clipped_wait_frames,
+            enable_clipping_predictor,
+            target_range_max_dbfs: -18,
+            target_range_min_dbfs: -30,
+            update_input_volume_wait_frames,
+            speech_probability_threshold: 0.5,
+            speech_ratio_threshold: SPEECH_RATIO_THRESHOLD,
+            ..Config::default()
+        };
+        InputVolumeController::new(1, config)
+    }
+
+    // Mirrors `InputVolumeControllerTestHelper`: an initialized controller and
+    // an audio buffer filled with zeros.
+    fn create_helper(config: Config) -> (InputVolumeController, AudioBuffer) {
+        let mut controller = InputVolumeController::new(1, config);
+        controller.initialize();
+        let mut audio_buffer = create_audio_buffer();
+        write_audio_buffer_samples(0.0, 0.0, &mut audio_buffer);
+        (controller, audio_buffer)
+    }
+
+    #[test]
+    fn check_is_alive() {
+        for num_channels in [1usize, 2, 3, 6] {
+            for sample_rate_hz in [8000usize, 16000, 32000, 48000] {
+                let debug = format!("num_channels: {num_channels}, rate: {sample_rate_hz}");
+                let config = Config {
+                    enable_clipping_predictor: true,
+                    ..upstream_default_config()
+                };
+                let mut controller = InputVolumeController::new(num_channels as i32, config);
+                controller.initialize();
+                let mut buffer = AudioBuffer::from_sample_rates(
+                    sample_rate_hz,
+                    num_channels,
+                    sample_rate_hz,
+                    num_channels,
+                    sample_rate_hz,
+                );
+
+                const STARTUP_VOLUME: i32 = 100;
+                let mut applied_initial_volume = STARTUP_VOLUME;
+
+                // Trigger a downward adaptation with clipping.
+                let level_within_target_dbfs =
+                    (config.target_range_min_dbfs + config.target_range_max_dbfs) / 2;
+                write_alternating_audio_buffer_samples(MAX_SAMPLE_S16, &mut buffer);
+                let initial_volume1 = applied_initial_volume;
+                for _ in 0..400 {
+                    controller.analyze_input_audio(applied_initial_volume, &buffer);
+                    applied_initial_volume = controller
+                        .recommend_input_volume(
+                            LOW_SPEECH_PROBABILITY,
+                            Some(level_within_target_dbfs as f32),
+                        )
+                        .expect(&debug);
+                }
+                assert!(controller.recommended_input_volume() < initial_volume1, "{debug}");
+
+                // Fill in audio that does not clip.
+                write_alternating_audio_buffer_samples(1234.5, &mut buffer);
+
+                // Trigger an upward adaptation.
+                let initial_volume2 = controller.recommended_input_volume();
+                for _ in 0..config.clipped_wait_frames {
+                    controller.analyze_input_audio(applied_initial_volume, &buffer);
+                    applied_initial_volume = controller
+                        .recommend_input_volume(
+                            HIGH_SPEECH_PROBABILITY,
+                            Some((config.target_range_min_dbfs - 5) as f32),
+                        )
+                        .expect(&debug);
+                }
+                assert!(controller.recommended_input_volume() > initial_volume2, "{debug}");
+
+                // Trigger a downward adaptation.
+                let initial_volume = controller.recommended_input_volume();
+                for _ in 0..config.update_input_volume_wait_frames {
+                    controller.analyze_input_audio(applied_initial_volume, &buffer);
+                    applied_initial_volume = controller
+                        .recommend_input_volume(
+                            HIGH_SPEECH_PROBABILITY,
+                            Some((config.target_range_max_dbfs + 5) as f32),
+                        )
+                        .expect(&debug);
+                }
+                assert!(controller.recommended_input_volume() < initial_volume, "{debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_min_volume_respected_when_applied_volume_non_zero() {
+        for min_input_volume in [12, 20] {
+            let (mut controller, audio_buffer) = create_helper(Config {
+                min_input_volume,
+                target_range_min_dbfs: -30,
+                update_input_volume_wait_frames: 1,
+                speech_probability_threshold: 0.5,
+                speech_ratio_threshold: 0.5,
+                ..upstream_default_config()
+            });
+
+            // Volume change possible; speech level below the digital gain window.
+            let volume = call_agc_sequence(&mut controller, &audio_buffer, 1, 0.9, Some(-80.0), 1)
+                .expect("volume expected");
+
+            assert_eq!(volume, min_input_volume);
+        }
+    }
+
+    #[test]
+    fn min_volume_repeatedly_respected_when_applied_volume_non_zero() {
+        for min_input_volume in [12, 20] {
+            let (mut controller, audio_buffer) = create_helper(Config {
+                min_input_volume,
+                target_range_min_dbfs: -30,
+                update_input_volume_wait_frames: 1,
+                speech_probability_threshold: 0.5,
+                speech_ratio_threshold: 0.5,
+                ..upstream_default_config()
+            });
+
+            // Volume change possible; speech level below the digital gain window.
+            for _ in 0..100 {
+                let volume =
+                    call_agc_sequence(&mut controller, &audio_buffer, 1, 0.9, Some(-80.0), 1)
+                        .expect("volume expected");
+                assert!(volume >= min_input_volume);
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_detection_lowers_volume() {
+        for min_input_volume in [12, 20] {
+            let (mut controller, mut audio_buffer) = create_helper(parity_config(min_input_volume));
+            let mut volume = call_agc_sequence(
+                &mut controller,
+                &audio_buffer,
+                255,
+                HIGH_SPEECH_PROBABILITY,
+                Some(SPEECH_LEVEL),
+                1,
+            )
+            .expect("volume expected");
+
+            assert_eq!(volume, 255);
+
+            write_alternating_audio_buffer_samples(0.99 * MAX_SAMPLE_S16, &mut audio_buffer);
+            volume = call_agc_sequence(
+                &mut controller,
+                &audio_buffer,
+                volume,
+                HIGH_SPEECH_PROBABILITY,
+                Some(SPEECH_LEVEL),
+                100,
+            )
+            .expect("volume expected");
+
+            assert_eq!(volume, 255);
+
+            write_alternating_audio_buffer_samples(MAX_SAMPLE_S16, &mut audio_buffer);
+            volume = call_agc_sequence(
+                &mut controller,
+                &audio_buffer,
+                volume,
+                HIGH_SPEECH_PROBABILITY,
+                Some(SPEECH_LEVEL),
+                100,
+            )
+            .expect("volume expected");
+
+            assert_eq!(volume, 240);
+        }
+    }
+
+    // Upstream is a `TEST_P` over min input volumes {12, 20} that ignores the
+    // parameter; it runs once here.
+    #[test]
+    fn clipping_parameters_verified() {
+        let mut controller = create_input_volume_controller(
+            CLIPPED_LEVEL_STEP,
+            CLIPPED_RATIO_THRESHOLD,
+            CLIPPED_WAIT_FRAMES,
+            false,
+            0,
+        );
+        controller.initialize();
+        assert_eq!(controller.clipped_level_step, CLIPPED_LEVEL_STEP);
+        assert_eq!(controller.clipped_ratio_threshold, CLIPPED_RATIO_THRESHOLD);
+        assert_eq!(controller.clipped_wait_frames, CLIPPED_WAIT_FRAMES);
+
+        let mut controller_custom = create_input_volume_controller(10, 0.2, 50, false, 0);
+        controller_custom.initialize();
+        assert_eq!(controller_custom.clipped_level_step, 10);
+        assert_eq!(controller_custom.clipped_ratio_threshold, 0.2);
+        assert_eq!(controller_custom.clipped_wait_frames, 50);
+    }
+
+    #[test]
+    fn check_process_rms_error_decreases_input_volume_repeatedly() {
+        const INITIAL_INPUT_VOLUME: i32 = 100;
+        let mut mono_controller = MonoInputVolumeController::new(
+            64,
+            32,
+            2,
+            HIGH_SPEECH_PROBABILITY,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        mono_controller.initialize();
+
+        let mut volume_before = update_recommended_input_volume(
+            &mut mono_controller,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        volume_before = update_recommended_input_volume(
+            &mut mono_controller,
+            volume_before,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert!(volume_before < INITIAL_INPUT_VOLUME);
+
+        let mut volume_after = update_recommended_input_volume(
+            &mut mono_controller,
+            volume_before,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        volume_after = update_recommended_input_volume(
+            &mut mono_controller,
+            volume_after,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert!(volume_after < volume_before);
+    }
+
+    #[test]
+    fn check_process_positive_rms_error_increases_input_volume_repeatedly() {
+        const INITIAL_INPUT_VOLUME: i32 = 100;
+        let mut mono_controller = MonoInputVolumeController::new(
+            64,
+            32,
+            2,
+            HIGH_SPEECH_PROBABILITY,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        mono_controller.initialize();
+
+        let mut volume_before = update_recommended_input_volume(
+            &mut mono_controller,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(10),
+        );
+        volume_before = update_recommended_input_volume(
+            &mut mono_controller,
+            volume_before,
+            HIGH_SPEECH_PROBABILITY,
+            Some(10),
+        );
+
+        assert!(volume_before > INITIAL_INPUT_VOLUME);
+
+        let mut volume_after = update_recommended_input_volume(
+            &mut mono_controller,
+            volume_before,
+            HIGH_SPEECH_PROBABILITY,
+            Some(10),
+        );
+        volume_after = update_recommended_input_volume(
+            &mut mono_controller,
+            volume_after,
+            HIGH_SPEECH_PROBABILITY,
+            Some(10),
+        );
+
+        assert!(volume_after > volume_before);
+    }
+
+    #[test]
+    fn check_min_mic_level_is_effective() {
+        const INITIAL_INPUT_VOLUME: i32 = 100;
+        const MIN_MIC_LEVEL: i32 = 64;
+        let mut mono_controller_1 = MonoInputVolumeController::new(
+            64,
+            MIN_MIC_LEVEL,
+            2,
+            HIGH_SPEECH_PROBABILITY,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        let mut mono_controller_2 = MonoInputVolumeController::new(
+            64,
+            MIN_MIC_LEVEL,
+            2,
+            HIGH_SPEECH_PROBABILITY,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        mono_controller_1.initialize();
+        mono_controller_2.initialize();
+
+        let mut volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        let mut volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert_eq!(volume_1, INITIAL_INPUT_VOLUME);
+        assert_eq!(volume_2, INITIAL_INPUT_VOLUME);
+
+        volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            volume_1,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            volume_2,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-30),
+        );
+
+        assert!(volume_1 < INITIAL_INPUT_VOLUME);
+        assert!(volume_2 < volume_1);
+        assert_eq!(volume_2, MIN_MIC_LEVEL);
+    }
+
+    #[test]
+    fn check_update_input_volume_wait_frames_is_effective() {
+        const INITIAL_INPUT_VOLUME: i32 = 100;
+        let mut mono_controller_1 = MonoInputVolumeController::new(
+            64,
+            84,
+            1,
+            HIGH_SPEECH_PROBABILITY,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        let mut mono_controller_2 = MonoInputVolumeController::new(
+            64,
+            84,
+            3,
+            HIGH_SPEECH_PROBABILITY,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        mono_controller_1.initialize();
+        mono_controller_2.initialize();
+
+        let mut volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        let mut volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert_eq!(volume_1, INITIAL_INPUT_VOLUME);
+        assert_eq!(volume_2, INITIAL_INPUT_VOLUME);
+
+        volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            volume_1,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            volume_2,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert!(volume_1 < INITIAL_INPUT_VOLUME);
+        assert_eq!(volume_2, INITIAL_INPUT_VOLUME);
+
+        volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            volume_2,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert!(volume_2 < INITIAL_INPUT_VOLUME);
+    }
+
+    #[test]
+    fn check_speech_probability_threshold_is_effective() {
+        const INITIAL_INPUT_VOLUME: i32 = 100;
+        const SPEECH_PROBABILITY_THRESHOLD: f32 = 0.8;
+        let mut mono_controller_1 = MonoInputVolumeController::new(
+            64,
+            84,
+            2,
+            SPEECH_PROBABILITY_THRESHOLD,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        let mut mono_controller_2 = MonoInputVolumeController::new(
+            64,
+            84,
+            2,
+            SPEECH_PROBABILITY_THRESHOLD,
+            SPEECH_RATIO_THRESHOLD,
+        );
+        mono_controller_1.initialize();
+        mono_controller_2.initialize();
+
+        let mut volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            INITIAL_INPUT_VOLUME,
+            SPEECH_PROBABILITY_THRESHOLD,
+            Some(-10),
+        );
+        let mut volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            INITIAL_INPUT_VOLUME,
+            SPEECH_PROBABILITY_THRESHOLD,
+            Some(-10),
+        );
+
+        assert_eq!(volume_1, INITIAL_INPUT_VOLUME);
+        assert_eq!(volume_2, INITIAL_INPUT_VOLUME);
+
+        volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            volume_1,
+            SPEECH_PROBABILITY_THRESHOLD - 0.1,
+            Some(-10),
+        );
+        volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            volume_2,
+            SPEECH_PROBABILITY_THRESHOLD,
+            Some(-10),
+        );
+
+        assert_eq!(volume_1, INITIAL_INPUT_VOLUME);
+        assert!(volume_2 < volume_1);
+    }
+
+    #[test]
+    fn check_speech_ratio_threshold_is_effective() {
+        const INITIAL_INPUT_VOLUME: i32 = 100;
+        let mut mono_controller_1 =
+            MonoInputVolumeController::new(64, 84, 4, HIGH_SPEECH_PROBABILITY, 0.75);
+        let mut mono_controller_2 =
+            MonoInputVolumeController::new(64, 84, 4, HIGH_SPEECH_PROBABILITY, 0.75);
+        mono_controller_1.initialize();
+        mono_controller_2.initialize();
+
+        let mut volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        let mut volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            INITIAL_INPUT_VOLUME,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            volume_1,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            volume_2,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            volume_1,
+            LOW_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            volume_2,
+            LOW_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert_eq!(volume_1, INITIAL_INPUT_VOLUME);
+        assert_eq!(volume_2, INITIAL_INPUT_VOLUME);
+
+        volume_1 = update_recommended_input_volume(
+            &mut mono_controller_1,
+            volume_1,
+            LOW_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+        volume_2 = update_recommended_input_volume(
+            &mut mono_controller_2,
+            volume_2,
+            HIGH_SPEECH_PROBABILITY,
+            Some(-10),
+        );
+
+        assert_eq!(volume_1, INITIAL_INPUT_VOLUME);
+        assert!(volume_2 < volume_1);
     }
 }

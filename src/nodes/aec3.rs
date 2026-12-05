@@ -9,8 +9,10 @@ use crate::graph::{
     NodeRunner, NodeSpec, OutPort, OutputOptions, Packet, ProcessCtx, QueueConfig, SchedulePlan,
 };
 
-use super::audio::{AudioChunk, AudioFormat};
-use super::util::{ChunkIo, internal_sample_rate, maybe_enable_diagnostics, validate_audio_format};
+use super::audio::{AudioChunk, AudioFormat, SplitAudio, SplitFormat};
+use super::util::{
+    ChunkIo, SplitIo, maybe_enable_diagnostics, validate_audio_format, validate_split_format,
+};
 
 pub type Aec3Metrics = Metrics;
 
@@ -24,11 +26,16 @@ pub struct DiagnosticEvent {
 pub struct Aec3Node {
     node_id: NodeId,
     pub render_in: crate::graph::InPort<AudioChunk>,
-    pub capture_in: crate::graph::InPort<AudioChunk>,
+    /// Band-split capture, from a [`crate::nodes::split`] node.
+    pub capture_in: crate::graph::InPort<SplitAudio>,
     pub delay_in: crate::graph::InPort<i32>,
     pub capture_output_used_in: crate::graph::InPort<bool>,
-    pub capture_out: OutPort<AudioChunk>,
-    pub linear_out: Option<OutPort<AudioChunk>>,
+    /// Band-split capture after echo removal, for further band-domain nodes or
+    /// a [`crate::nodes::merge`] node.
+    pub capture_out: OutPort<SplitAudio>,
+    /// The linear filter output, 16 kHz with one band, before residual echo
+    /// suppression.
+    pub linear_out: Option<OutPort<SplitAudio>>,
     pub metrics_out: Option<OutPort<Aec3Metrics>>,
     pub diagnostics_out: Option<OutPort<DiagnosticEvent>>,
 }
@@ -36,7 +43,7 @@ pub struct Aec3Node {
 #[derive(Debug, Clone)]
 pub struct Aec3NodeBuilder {
     render_format: AudioFormat,
-    capture_format: AudioFormat,
+    capture_format: SplitFormat,
     config: Option<EchoCanceller3Config>,
     export_linear_output: bool,
     export_metrics: bool,
@@ -47,7 +54,11 @@ pub struct Aec3NodeBuilder {
     initial_delay_ms: Option<i32>,
 }
 
-pub fn builder(render_format: AudioFormat, capture_format: AudioFormat) -> Aec3NodeBuilder {
+/// Starts an AEC3 node. Render audio arrives full band and is split inside the
+/// node; capture audio arrives already split, in `capture_format`, whose rate
+/// is the rate AEC3 runs at. [`SplitFormat::for_streams`] gives the rate the
+/// reference would use for a capture and render pair.
+pub fn builder(render_format: AudioFormat, capture_format: SplitFormat) -> Aec3NodeBuilder {
     Aec3NodeBuilder {
         render_format,
         capture_format,
@@ -119,9 +130,9 @@ impl NodeSpec for Aec3NodeBuilder {
 
     fn register(self, graph: &mut GraphBuilder) -> GraphResult<Self::Handles> {
         validate_audio_format(self.render_format, "Aec3Node")?;
-        validate_audio_format(self.capture_format, "Aec3Node")?;
+        validate_split_format(self.capture_format, "Aec3Node")?;
 
-        let linear_format = AudioFormat::ten_ms(16_000, self.capture_format.channels);
+        let linear_format = SplitFormat::new(16_000, self.capture_format.channels);
         let node = graph.new_node("aec3");
         // `latest(1)` is safe on this trigger input because the runner reads
         // render audio only through `ctx.trigger_packet`, never `ctx.take`:
@@ -136,7 +147,7 @@ impl NodeSpec for Aec3NodeBuilder {
                 format_key: Some(self.render_format.schema_key()),
             },
         );
-        let capture_in = graph.register_input::<AudioChunk>(
+        let capture_in = graph.register_input::<SplitAudio>(
             node,
             "capture_in",
             InputOptions {
@@ -162,7 +173,7 @@ impl NodeSpec for Aec3NodeBuilder {
                 ..InputOptions::default()
             },
         );
-        let capture_out = graph.register_output::<AudioChunk>(
+        let capture_out = graph.register_output::<SplitAudio>(
             node,
             "capture_out",
             OutputOptions {
@@ -170,7 +181,7 @@ impl NodeSpec for Aec3NodeBuilder {
             },
         );
         let linear_out = self.export_linear_output.then(|| {
-            graph.register_output::<AudioChunk>(
+            graph.register_output::<SplitAudio>(
                 node,
                 "linear_out",
                 OutputOptions {
@@ -230,19 +241,19 @@ impl NodeSpec for Aec3NodeBuilder {
 
 struct Aec3Factory {
     render_format: AudioFormat,
-    capture_format: AudioFormat,
-    linear_format: AudioFormat,
+    capture_format: SplitFormat,
+    linear_format: SplitFormat,
     config: Option<EchoCanceller3Config>,
     diagnostics_enabled: bool,
     diagnostics_output_dir: Option<PathBuf>,
     diagnostics_level: Option<DiagnosticLevel>,
     initial_delay_ms: Option<i32>,
     render_in: crate::graph::InPort<AudioChunk>,
-    capture_in: crate::graph::InPort<AudioChunk>,
+    capture_in: crate::graph::InPort<SplitAudio>,
     delay_in: crate::graph::InPort<i32>,
     capture_output_used_in: crate::graph::InPort<bool>,
-    capture_out: OutPort<AudioChunk>,
-    linear_out: Option<OutPort<AudioChunk>>,
+    capture_out: OutPort<SplitAudio>,
+    linear_out: Option<OutPort<SplitAudio>>,
     metrics_out: Option<OutPort<Aec3Metrics>>,
     diagnostics_out: Option<OutPort<DiagnosticEvent>>,
 }
@@ -258,7 +269,7 @@ impl NodeFactory for Aec3Factory {
             self.diagnostics_level,
         );
 
-        let internal_rate = internal_sample_rate(self.capture_format, Some(self.render_format));
+        let internal_rate = self.capture_format.sample_rate_hz as usize;
         // A default multichannel config is supplied only when the caller set no
         // config: if the caller provides a non-multichannel config, that config
         // is used for both mono and multichannel echo cancellation.
@@ -306,11 +317,8 @@ impl NodeFactory for Aec3Factory {
             metrics_out: self.metrics_out,
             diagnostics_out: self.diagnostics_out,
             render_io: ChunkIo::new(self.render_format, internal_rate),
-            capture_io: ChunkIo::new(self.capture_format, internal_rate),
-            linear_io: self
-                .linear_out
-                .map(|_| ChunkIo::new(self.linear_format, 16_000)),
-            linear_format: self.linear_format,
+            capture_io: SplitIo::new(self.capture_format),
+            linear_io: self.linear_out.map(|_| SplitIo::new(self.linear_format)),
             echo,
         }))
     }
@@ -326,17 +334,16 @@ struct Aec3Runner {
     last_delay_ms: Option<i32>,
     last_capture_output_used: Option<bool>,
     render_in: crate::graph::InPort<AudioChunk>,
-    capture_in: crate::graph::InPort<AudioChunk>,
+    capture_in: crate::graph::InPort<SplitAudio>,
     delay_in: crate::graph::InPort<i32>,
     capture_output_used_in: crate::graph::InPort<bool>,
-    capture_out: OutPort<AudioChunk>,
-    linear_out: Option<OutPort<AudioChunk>>,
+    capture_out: OutPort<SplitAudio>,
+    linear_out: Option<OutPort<SplitAudio>>,
     metrics_out: Option<OutPort<Aec3Metrics>>,
     diagnostics_out: Option<OutPort<DiagnosticEvent>>,
     render_io: ChunkIo,
-    capture_io: ChunkIo,
-    linear_io: Option<ChunkIo>,
-    linear_format: AudioFormat,
+    capture_io: SplitIo,
+    linear_io: Option<SplitIo>,
     echo: EchoCanceller3,
 }
 
@@ -465,13 +472,12 @@ impl NodeRunner for Aec3Runner {
             return Ok(());
         };
 
+        // As in the reference, AEC3 sees the full band (for saturation) before
+        // it processes the bands.
         self.capture_io
-            .load_chunk(capture_packet.payload(), "Aec3Node(capture)")?;
+            .load(capture_packet.payload(), "Aec3Node(capture)")?;
         self.echo
             .analyze_capture(self.capture_io.audio_buffer_mut());
-        self.capture_io
-            .audio_buffer_mut()
-            .split_into_frequency_bands();
 
         if let (Some(linear_out), Some(linear_io)) = (self.linear_out, self.linear_io.as_mut()) {
             self.echo.process_capture_with_linear_output(
@@ -479,14 +485,11 @@ impl NodeRunner for Aec3Runner {
                 linear_io.audio_buffer_mut(),
                 capture_packet.meta().discontinuity,
             );
-            linear_io.audio_buffer_mut().merge_frequency_bands();
-            let mut linear_chunk = AudioChunk::silence(self.linear_format);
-            linear_io.store_chunk(&mut linear_chunk)?;
             ctx.emit(
                 linear_out,
                 Packet {
                     meta: capture_packet.meta().clone(),
-                    payload: linear_chunk,
+                    payload: linear_io.to_split_audio(),
                 },
             )?;
         } else {
@@ -496,8 +499,7 @@ impl NodeRunner for Aec3Runner {
             );
         }
 
-        self.capture_io.audio_buffer_mut().merge_frequency_bands();
-        self.capture_io.store_chunk(capture_packet.payload_mut())?;
+        self.capture_io.store_bands(capture_packet.payload_mut());
         let metrics = self.echo.metrics();
         let meta = capture_packet.meta().clone();
         ctx.emit_handle(self.capture_out, capture_packet)?;

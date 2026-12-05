@@ -3,7 +3,7 @@ use crate::audio_processing::audio_buffer::AudioBuffer;
 use crate::audio_processing::stream_config::StreamConfig;
 use crate::graph::{GraphError, GraphResult};
 
-use super::audio::{AudioChunk, AudioFormat};
+use super::audio::{AudioChunk, AudioFormat, SplitAudio, SplitFormat};
 
 pub(crate) fn validate_audio_format(format: AudioFormat, node: &str) -> GraphResult<()> {
     if format.sample_rate_hz < 16_000 || format.sample_rate_hz > 48_000 {
@@ -27,6 +27,22 @@ pub(crate) fn validate_audio_format(format: AudioFormat, node: &str) -> GraphRes
         )));
     }
 
+    Ok(())
+}
+
+pub(crate) fn validate_split_format(format: SplitFormat, node: &str) -> GraphResult<()> {
+    if !matches!(format.sample_rate_hz, 16_000 | 32_000 | 48_000) {
+        return Err(GraphError::NodeError(format!(
+            "{} only supports band-split audio at 16, 32 or 48 kHz (got {} Hz)",
+            node, format.sample_rate_hz
+        )));
+    }
+    if format.channels == 0 {
+        return Err(GraphError::NodeError(format!(
+            "{} requires at least one channel",
+            node
+        )));
+    }
     Ok(())
 }
 
@@ -137,6 +153,63 @@ impl ChunkIo {
             chunk.samples_mut(),
         );
         Ok(())
+    }
+}
+
+/// An [`AudioBuffer`] that band-domain nodes load [`SplitAudio`] into, run
+/// their processing on, and store back from.
+pub(crate) struct SplitIo {
+    format: SplitFormat,
+    audio_buffer: AudioBuffer,
+}
+
+impl SplitIo {
+    pub(crate) fn new(format: SplitFormat) -> Self {
+        let rate = format.sample_rate_hz as usize;
+        let channels = usize::from(format.channels);
+        Self {
+            format,
+            audio_buffer: AudioBuffer::from_sample_rates(rate, channels, rate, channels, rate),
+        }
+    }
+
+    pub(crate) fn audio_buffer(&self) -> &AudioBuffer {
+        &self.audio_buffer
+    }
+
+    pub(crate) fn audio_buffer_mut(&mut self) -> &mut AudioBuffer {
+        &mut self.audio_buffer
+    }
+
+    fn check(&self, audio: &SplitAudio, node: &str) -> GraphResult<()> {
+        if audio.format() != self.format {
+            return Err(GraphError::NodeError(format!(
+                "{} expected {}, got {}",
+                node,
+                self.format.schema_key(),
+                audio.format().schema_key()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Loads the full band and the bands of `audio`.
+    pub(crate) fn load(&mut self, audio: &SplitAudio, node: &str) -> GraphResult<()> {
+        self.check(audio, node)?;
+        audio.load_into(&mut self.audio_buffer);
+        Ok(())
+    }
+
+    /// Writes the processed bands back into `audio`.
+    pub(crate) fn store_bands(&self, audio: &mut SplitAudio) {
+        audio.store_bands_from(&self.audio_buffer);
+    }
+
+    /// Returns a new frame holding the buffer's full band and bands.
+    pub(crate) fn to_split_audio(&self) -> SplitAudio {
+        let mut audio = SplitAudio::silence(self.format);
+        audio.store_from(&self.audio_buffer);
+        audio
     }
 }
 

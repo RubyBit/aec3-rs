@@ -277,6 +277,7 @@ impl EchoCanceller3 {
         let capture_sub_frame = allocate_tensor(num_bands, num_capture_channels, SUB_FRAME_LENGTH);
 
         let block_delay_buffer = BlockDelayBuffer::new(
+            num_capture_channels,
             num_bands,
             AudioBuffer::SPLIT_BAND_SIZE,
             config_selector
@@ -1624,5 +1625,287 @@ mod tests {
         assert_eq!(aec3.num_render_channels_to_aec, 2);
         feed_render_frames(&mut aec3, &[0.5, 0.5], 50);
         assert_eq!(aec3.num_render_channels_to_aec, 2);
+    }
+
+    fn run_aec_in_stereo(
+        buffer: &mut AudioBuffer,
+        aec3: &mut EchoCanceller3,
+        channel_0_value: f32,
+        channel_1_value: f32,
+    ) {
+        buffer.channel_mut(0).fill(channel_0_value);
+        buffer.channel_mut(1).fill(channel_1_value);
+        aec3.analyze_render(buffer);
+        aec3.analyze_capture(buffer);
+        aec3.process_capture(buffer, /*level_change=*/ false);
+    }
+
+    fn run_aec_in_mono(buffer: &mut AudioBuffer, aec3: &mut EchoCanceller3, channel_0_value: f32) {
+        buffer.channel_mut(0).fill(channel_0_value);
+        aec3.analyze_render(buffer);
+        aec3.analyze_capture(buffer);
+        aec3.process_capture(buffer, /*level_change=*/ false);
+    }
+
+    /// Upstream's `StereoRenderProcessingActiveForTesting()`.
+    fn stereo_render_processing_active(aec3: &EchoCanceller3) -> bool {
+        aec3.multichannel_content_detector
+            .is_proper_multi_channel_content_detected()
+    }
+
+    /// `filter.coarse_initial.length_blocks` of upstream's
+    /// `GetActiveConfigForTesting()`.
+    fn active_shadow_initial_length_blocks(aec3: &EchoCanceller3) -> usize {
+        aec3.config_selector
+            .active_config()
+            .filter
+            .shadow_initial
+            .length_blocks
+    }
+
+    fn audio_buffer_for_rate(sample_rate_hz: usize, num_channels: usize) -> AudioBuffer {
+        AudioBuffer::from_sample_rates(
+            sample_rate_hz,
+            num_channels,
+            sample_rate_hz,
+            num_channels,
+            sample_rate_hz,
+        )
+    }
+
+    #[test]
+    fn detection_of_proper_stereo() {
+        const SAMPLE_RATE_HZ: i32 = 16_000;
+        const NUM_CHANNELS: usize = 2;
+        let mut buffer = audio_buffer_for_rate(SAMPLE_RATE_HZ as usize, NUM_CHANNELS);
+
+        const NUM_BLOCKS_FOR_MONO_CONFIG: usize = 1;
+        const NUM_BLOCKS_FOR_SURROUND_CONFIG: usize = 2;
+        let mut mono_config = EchoCanceller3Config::default();
+
+        mono_config.multi_channel.detect_stereo_content = true;
+        mono_config.multi_channel.stereo_detection_threshold = 0.0;
+        mono_config
+            .multi_channel
+            .stereo_detection_hysteresis_seconds = 0.0;
+        let mut multichannel_config = mono_config.clone();
+        mono_config.filter.shadow_initial.length_blocks = NUM_BLOCKS_FOR_MONO_CONFIG;
+        multichannel_config.filter.shadow_initial.length_blocks = NUM_BLOCKS_FOR_SURROUND_CONFIG;
+
+        let mut aec3 = EchoCanceller3::with_multichannel_config(
+            mono_config,
+            Some(multichannel_config),
+            SAMPLE_RATE_HZ,
+            NUM_CHANNELS,
+            NUM_CHANNELS,
+        );
+
+        assert!(!stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_MONO_CONFIG
+        );
+
+        run_aec_in_stereo(&mut buffer, &mut aec3, 100.0, 100.0);
+        assert!(!stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_MONO_CONFIG
+        );
+
+        run_aec_in_stereo(&mut buffer, &mut aec3, 100.0, 101.0);
+        assert!(stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_SURROUND_CONFIG
+        );
+    }
+
+    #[test]
+    fn detection_of_proper_stereo_using_threshold() {
+        const SAMPLE_RATE_HZ: i32 = 16_000;
+        const NUM_CHANNELS: usize = 2;
+        let mut buffer = audio_buffer_for_rate(SAMPLE_RATE_HZ as usize, NUM_CHANNELS);
+
+        const NUM_BLOCKS_FOR_MONO_CONFIG: usize = 1;
+        const NUM_BLOCKS_FOR_SURROUND_CONFIG: usize = 2;
+        let mut mono_config = EchoCanceller3Config::default();
+
+        const STEREO_DETECTION_THRESHOLD: f32 = 2.0;
+        mono_config.multi_channel.detect_stereo_content = true;
+        mono_config.multi_channel.stereo_detection_threshold = STEREO_DETECTION_THRESHOLD;
+        mono_config
+            .multi_channel
+            .stereo_detection_hysteresis_seconds = 0.0;
+        let mut multichannel_config = mono_config.clone();
+        mono_config.filter.shadow_initial.length_blocks = NUM_BLOCKS_FOR_MONO_CONFIG;
+        multichannel_config.filter.shadow_initial.length_blocks = NUM_BLOCKS_FOR_SURROUND_CONFIG;
+
+        let mut aec3 = EchoCanceller3::with_multichannel_config(
+            mono_config,
+            Some(multichannel_config),
+            SAMPLE_RATE_HZ,
+            NUM_CHANNELS,
+            NUM_CHANNELS,
+        );
+
+        assert!(!stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_MONO_CONFIG
+        );
+
+        run_aec_in_stereo(
+            &mut buffer,
+            &mut aec3,
+            100.0,
+            100.0 + STEREO_DETECTION_THRESHOLD - 1.0,
+        );
+        assert!(!stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_MONO_CONFIG
+        );
+
+        run_aec_in_stereo(
+            &mut buffer,
+            &mut aec3,
+            100.0,
+            100.0 + STEREO_DETECTION_THRESHOLD + 10.0,
+        );
+        assert!(stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_SURROUND_CONFIG
+        );
+    }
+
+    #[test]
+    fn detection_of_proper_stereo_using_hysteresis() {
+        const SAMPLE_RATE_HZ: i32 = 16_000;
+        const NUM_CHANNELS: usize = 2;
+        let mut buffer = audio_buffer_for_rate(SAMPLE_RATE_HZ as usize, NUM_CHANNELS);
+
+        const NUM_BLOCKS_FOR_MONO_CONFIG: usize = 1;
+        const NUM_BLOCKS_FOR_SURROUND_CONFIG: usize = 2;
+        let mut mono_config = EchoCanceller3Config::default();
+
+        mono_config.multi_channel.detect_stereo_content = true;
+        mono_config
+            .multi_channel
+            .stereo_detection_hysteresis_seconds = 0.5;
+        let mut surround_config = mono_config.clone();
+        mono_config.filter.shadow_initial.length_blocks = NUM_BLOCKS_FOR_MONO_CONFIG;
+        surround_config.filter.shadow_initial.length_blocks = NUM_BLOCKS_FOR_SURROUND_CONFIG;
+        let hysteresis_seconds = mono_config
+            .multi_channel
+            .stereo_detection_hysteresis_seconds;
+
+        let mut aec3 = EchoCanceller3::with_multichannel_config(
+            mono_config,
+            Some(surround_config),
+            SAMPLE_RATE_HZ,
+            NUM_CHANNELS,
+            NUM_CHANNELS,
+        );
+
+        assert!(!stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_MONO_CONFIG
+        );
+
+        run_aec_in_stereo(&mut buffer, &mut aec3, 100.0, 100.0);
+        assert!(!stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_MONO_CONFIG
+        );
+
+        const NUM_FRAMES_PER_SECOND: i32 = 100;
+        for k in 0..(NUM_FRAMES_PER_SECOND as f32 * hysteresis_seconds) as i32 {
+            run_aec_in_stereo(&mut buffer, &mut aec3, 100.0, 101.0);
+            assert!(!stereo_render_processing_active(&aec3), "frame {k}");
+            assert_eq!(
+                active_shadow_initial_length_blocks(&aec3),
+                NUM_BLOCKS_FOR_MONO_CONFIG,
+                "frame {k}"
+            );
+        }
+
+        run_aec_in_stereo(&mut buffer, &mut aec3, 100.0, 101.0);
+        assert!(stereo_render_processing_active(&aec3));
+        assert_eq!(
+            active_shadow_initial_length_blocks(&aec3),
+            NUM_BLOCKS_FOR_SURROUND_CONFIG
+        );
+    }
+
+    #[test]
+    fn stereo_content_detection_for_mono_signals() {
+        const SAMPLE_RATE_HZ: i32 = 16_000;
+
+        const NUM_BLOCKS_FOR_MONO_CONFIG: usize = 1;
+        const NUM_BLOCKS_FOR_SURROUND_CONFIG: usize = 2;
+        let mut mono_config = EchoCanceller3Config::default();
+
+        for detect_stereo_content in [false, true] {
+            mono_config.multi_channel.detect_stereo_content = detect_stereo_content;
+            let mut multichannel_config = mono_config.clone();
+            mono_config.filter.shadow_initial.length_blocks = NUM_BLOCKS_FOR_MONO_CONFIG;
+            multichannel_config.filter.shadow_initial.length_blocks =
+                NUM_BLOCKS_FOR_SURROUND_CONFIG;
+
+            let mut mono_buffer = audio_buffer_for_rate(SAMPLE_RATE_HZ as usize, 1);
+
+            let mut aec3 = EchoCanceller3::with_multichannel_config(
+                mono_config.clone(),
+                Some(multichannel_config),
+                SAMPLE_RATE_HZ,
+                1,
+                1,
+            );
+
+            assert!(!stereo_render_processing_active(&aec3));
+            assert_eq!(
+                active_shadow_initial_length_blocks(&aec3),
+                NUM_BLOCKS_FOR_MONO_CONFIG
+            );
+
+            run_aec_in_mono(&mut mono_buffer, &mut aec3, 100.0);
+            assert!(!stereo_render_processing_active(&aec3));
+            assert_eq!(
+                active_shadow_initial_length_blocks(&aec3),
+                NUM_BLOCKS_FOR_MONO_CONFIG
+            );
+        }
+    }
+
+    // Verifies that the check for the number of bands in the ProcessCapture input
+    // is correct by adjusting the sample rates of EchoCanceller3 and the input
+    // AudioBuffer to have a different number of bands.
+    #[test]
+    fn wrong_capture_num_bands_check_verification() {
+        for rate in [16_000, 32_000, 48_000] {
+            let mut tester = EchoCanceller3Tester::new(rate);
+            // Set aec3_sample_rate_hz to be different from sample_rate_hz in
+            // such a way that the number of bands for the rates are different.
+            let aec3_sample_rate_hz = if rate == 48_000 { 32_000 } else { 48_000 };
+            let mut aec3 =
+                EchoCanceller3::new(EchoCanceller3Config::default(), aec3_sample_rate_hz, 1, 1);
+            tester.populate_capture_frame(0, 100);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                aec3.process_capture(&mut tester.capture_buffer, false)
+            }));
+            assert!(result.is_err(), "Sample rate: {rate}");
+        }
+    }
+
+    // Verifies the check for correct sample rate.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    #[should_panic]
+    fn wrong_sample_rate() {
+        let _ = EchoCanceller3::new(EchoCanceller3Config::default(), 8001, 1, 1);
     }
 }

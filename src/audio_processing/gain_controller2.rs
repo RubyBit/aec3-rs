@@ -413,8 +413,6 @@ mod tests {
             clipped_wait_frames: 50,
             enable_clipping_predictor: true,
             target_range_max_dbfs: -6,
-            target_range_experimental_max_dbfs: InputVolumeControllerConfig::default()
-                .target_range_experimental_max_dbfs,
             target_range_min_dbfs: -70,
             update_input_volume_wait_frames: 100,
             speech_probability_threshold: 0.9,

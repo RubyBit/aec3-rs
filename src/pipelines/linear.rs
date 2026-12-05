@@ -6,6 +6,13 @@
 //!
 //! `render reference + microphone capture -> high-pass filter -> AEC3 -> noise suppression -> AGC2`
 //!
+//! As in the reference, capture audio is split into frequency bands once, after
+//! the full-band high-pass filter, and merged once, before AGC2: AEC3 and
+//! noise suppression both work on the same band-split frame. The noise
+//! suppressor estimates noise from the capture before echo removal, or from the
+//! AEC3 linear output when
+//! [`NsConfig::analyze_linear_aec_output_when_available`] is set.
+//!
 //! A fullband post filter runs after AGC2, as in the reference. It is only
 //! active at 48 kHz and can be turned off with
 //! [`LinearPipelineBuilder::enable_post_filter`].
@@ -63,8 +70,8 @@ use crate::graph::{
 };
 use crate::nodes::{
     aec3, agc2,
-    audio::{AudioChunk, AudioFormat},
-    hpf, ns, post_filter,
+    audio::{AudioChunk, AudioFormat, SplitFormat},
+    hpf, merge, ns, post_filter, split,
 };
 
 /// Builder for the standard linear voice pipeline.
@@ -111,10 +118,17 @@ pub struct LinearPipelineHandles {
     pub output_port: OutPort<AudioChunk>,
     /// High-pass filter node, when enabled.
     pub high_pass: Option<hpf::HighPassNode>,
+    /// Splits capture into frequency bands for AEC3 and noise suppression.
+    pub split: split::SplitNode,
     /// AEC3 node handle.
     pub aec3: aec3::Aec3Node,
     /// Noise suppression node, when enabled.
     pub noise_suppression: Option<ns::NoiseSuppressorNode>,
+    /// Merges the bands back into full-band capture.
+    pub merge: merge::MergeNode,
+    /// Merges the AEC3 linear output for the `linear_output` sink, when
+    /// exported.
+    pub linear_merge: Option<merge::MergeNode>,
     /// AGC2 node, when enabled.
     pub gain_controller2: Option<agc2::Agc2Node>,
     /// Fullband post filter node, when enabled.
@@ -260,8 +274,9 @@ impl LinearPipelineBuilder {
         let uses_linear_analysis = self.enable_noise_suppression
             && self.ns_config.analyze_linear_aec_output_when_available;
         let export_linear_output = self.export_linear_output || uses_linear_analysis;
+        let split_format = SplitFormat::for_streams(self.capture_format, Some(self.render_format));
 
-        let mut aec3_builder = aec3::builder(self.render_format, self.capture_format)
+        let mut aec3_builder = aec3::builder(self.render_format, split_format)
             .export_linear_output(export_linear_output)
             .export_metrics(self.export_metrics);
         if let Some(config) = self.aec3_config {
@@ -272,38 +287,53 @@ impl LinearPipelineBuilder {
         }
         let aec3 = aec3_builder.add_to(graph)?;
 
+        let split = split::builder(self.capture_format, split_format).add_to(graph)?;
         let high_pass = if self.enable_high_pass_filter {
             let filter = hpf::builder(self.capture_format).add_to(graph)?;
             graph.connect(capture, filter.audio_in)?;
-            graph.connect(filter.audio_out, aec3.capture_in)?;
+            graph.connect(filter.audio_out, split.audio_in)?;
             Some(filter)
         } else {
-            graph.connect(capture, aec3.capture_in)?;
+            graph.connect(capture, split.audio_in)?;
             None
         };
+        graph.connect(split.audio_out, aec3.capture_in)?;
         graph.connect(render, aec3.render_in)?;
         graph.connect(delay_ms, aec3.delay_in)?;
 
-        let mut output_port = aec3.capture_out;
+        let mut band_port = aec3.capture_out;
         let noise_suppression = if self.enable_noise_suppression {
-            let suppressor = ns::builder(self.capture_format)
-                .with_analysis_input(uses_linear_analysis)
+            let linear_format = SplitFormat::new(16_000, split_format.channels);
+            let analysis_format = if uses_linear_analysis {
+                linear_format
+            } else {
+                split_format
+            };
+            let suppressor = ns::builder(split_format)
+                .with_analysis_input(analysis_format)
                 .config(self.ns_config)
                 .add_to(graph)?;
-            graph.connect(output_port, suppressor.audio_in)?;
+            graph.connect(band_port, suppressor.audio_in)?;
+            let analysis_in = suppressor
+                .analysis_in
+                .expect("analysis input enabled for noise suppression");
             if uses_linear_analysis {
                 graph.connect(
                     aec3.linear_out.expect("linear output enabled for analysis"),
-                    suppressor
-                        .analysis_in
-                        .expect("analysis input enabled for linear output"),
+                    analysis_in,
                 )?;
+            } else {
+                graph.connect(split.audio_out, analysis_in)?;
             }
-            output_port = suppressor.audio_out;
+            band_port = suppressor.audio_out;
             Some(suppressor)
         } else {
             None
         };
+
+        let merge = merge::builder(split_format, self.capture_format).add_to(graph)?;
+        graph.connect(band_port, merge.audio_in)?;
+        let mut output_port = merge.audio_out;
 
         let gain_controller2 = if self.enable_gain_controller2 {
             let agc = agc2::builder(self.capture_format)
@@ -328,16 +358,23 @@ impl LinearPipelineBuilder {
 
         graph.connect(output_port, output)?;
 
-        let linear_output = if self.export_linear_output {
-            let sink = graph.sink::<AudioChunk>("linear_output", QueueConfig::audio_default());
+        let (linear_output, linear_merge) = if self.export_linear_output {
+            let linear_format = SplitFormat::new(16_000, split_format.channels);
+            let linear_merge = merge::builder(
+                linear_format,
+                AudioFormat::ten_ms(16_000, split_format.channels),
+            )
+            .add_to(graph)?;
             graph.connect(
                 aec3.linear_out
                     .expect("linear output sink requested but AEC3 linear output is disabled"),
-                sink,
+                linear_merge.audio_in,
             )?;
-            Some(sink)
+            let sink = graph.sink::<AudioChunk>("linear_output", QueueConfig::audio_default());
+            graph.connect(linear_merge.audio_out, sink)?;
+            (Some(sink), Some(linear_merge))
         } else {
-            None
+            (None, None)
         };
 
         let metrics = if self.export_metrics {
@@ -361,8 +398,11 @@ impl LinearPipelineBuilder {
             metrics,
             output_port,
             high_pass,
+            split,
             aec3,
             noise_suppression,
+            merge,
+            linear_merge,
             gain_controller2,
             post_filter,
         })

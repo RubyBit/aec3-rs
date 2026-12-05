@@ -1076,6 +1076,264 @@ mod tests {
         }
     }
 
+    /// Mirrors gtest's `EXPECT_FLOAT_EQ`: equal to within 4 ULPs.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    fn assert_float_eq(expected: f32, actual: f32) {
+        fn biased(x: f32) -> u32 {
+            let bits = x.to_bits();
+            if bits & 0x8000_0000 != 0 {
+                (!bits).wrapping_add(1)
+            } else {
+                bits | 0x8000_0000
+            }
+        }
+        let ulps = biased(expected).abs_diff(biased(actual));
+        assert!(
+            !expected.is_nan() && !actual.is_nan() && ulps <= 4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    const OPTIMIZATION_TEST_RENDER_CHANNELS: [usize; 4] = [1, 2, 4, 8];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    const OPTIMIZATION_TEST_PARTITIONS: [usize; 5] = [2, 5, 12, 30, 50];
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    fn randomize_block(random_generator: &mut Random, x: &mut Block) {
+        for band in 0..x.num_bands() {
+            for ch in 0..x.num_channels() {
+                randomize_sample_vector(random_generator, x.view_mut(band, ch));
+            }
+        }
+    }
+
+    // Shared body of upstream's `FilterAdaptationSse2Optimizations` and
+    // `FilterAdaptationAvx2Optimizations`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn verify_filter_adaptation_optimization(
+        apply_filter_opt: fn(&RenderBuffer, usize, &[Vec<FftData>], &mut FftData),
+        adapt_partitions_opt: fn(&RenderBuffer, &FftData, usize, &mut [Vec<FftData>]),
+    ) {
+        const SAMPLE_RATE_HZ: i32 = 48_000;
+        const NUM_BANDS: usize = num_bands_for_rate(SAMPLE_RATE_HZ);
+
+        for num_render_channels in OPTIMIZATION_TEST_RENDER_CHANNELS {
+            for num_partitions in OPTIMIZATION_TEST_PARTITIONS {
+                let mut render_delay_buffer = RenderDelayBuffer::new(
+                    EchoCanceller3Config::default(),
+                    SAMPLE_RATE_HZ,
+                    num_render_channels,
+                );
+                let mut random_generator = Random::new(42);
+                let mut x = Block::new(NUM_BANDS, num_render_channels);
+                let mut s_c = FftData::default();
+                let mut s_opt = FftData::default();
+                let mut g = FftData::default();
+                let mut h_c = vec![vec![FftData::default(); num_render_channels]; num_partitions];
+                let mut h_opt = vec![vec![FftData::default(); num_render_channels]; num_partitions];
+
+                for k in 0..500 {
+                    randomize_block(&mut random_generator, &mut x);
+                    render_delay_buffer.insert(&x);
+                    if k == 0 {
+                        render_delay_buffer.reset();
+                    }
+                    render_delay_buffer.prepare_capture_processing();
+                    let render_buffer = render_delay_buffer.render_buffer();
+
+                    apply_filter_opt(&render_buffer, num_partitions, &h_opt, &mut s_opt);
+                    apply_filter(&render_buffer, num_partitions, &h_c, &mut s_c);
+                    for j in 0..FFT_LENGTH_BY_2_PLUS_1 {
+                        assert_float_eq(s_c.re[j], s_opt.re[j]);
+                        assert_float_eq(s_c.im[j], s_opt.im[j]);
+                    }
+
+                    for a in g.re.iter_mut() {
+                        *a = random_generator.rand_float();
+                    }
+                    for a in g.im.iter_mut() {
+                        *a = random_generator.rand_float();
+                    }
+
+                    adapt_partitions_opt(&render_buffer, &g, num_partitions, &mut h_opt);
+                    adapt_partitions(&render_buffer, &g, num_partitions, &mut h_c);
+
+                    for p in 0..num_partitions {
+                        for ch in 0..num_render_channels {
+                            for j in 0..FFT_LENGTH_BY_2_PLUS_1 {
+                                assert_float_eq(h_c[p][ch].re[j], h_opt[p][ch].re[j]);
+                                assert_float_eq(h_c[p][ch].im[j], h_opt[p][ch].im[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    type ComputeFrequencyResponseFn =
+        fn(usize, &[Vec<FftData>], &mut Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]>);
+
+    // Shared body of upstream's `ComputeFrequencyResponse{Neon,Sse2,Avx2}Optimization`.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    fn verify_compute_frequency_response_optimization(
+        compute_frequency_response_opt: ComputeFrequencyResponseFn,
+    ) {
+        for num_render_channels in OPTIMIZATION_TEST_RENDER_CHANNELS {
+            for num_partitions in OPTIMIZATION_TEST_PARTITIONS {
+                let mut h = vec![vec![FftData::default(); num_render_channels]; num_partitions];
+                let mut h2 = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_partitions];
+                let mut h2_opt = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_partitions];
+
+                for (p, partition) in h.iter_mut().enumerate() {
+                    for (ch, entry) in partition.iter_mut().enumerate() {
+                        for k in 0..FFT_LENGTH_BY_2_PLUS_1 {
+                            entry.re[k] = k as f32 + p as f32 / 3.0 + ch as f32;
+                            entry.im[k] = p as f32 + k as f32 / 7.0 - ch as f32;
+                        }
+                    }
+                }
+
+                compute_frequency_response(num_partitions, &h, &mut h2);
+                compute_frequency_response_opt(num_partitions, &h, &mut h2_opt);
+
+                for p in 0..num_partitions {
+                    for k in 0..FFT_LENGTH_BY_2_PLUS_1 {
+                        assert_float_eq(h2[p][k], h2_opt[p][k]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Verifies that the optimized methods for filter adaptation are similar to
+    // their reference counterparts.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn filter_adaptation_neon_optimizations() {
+        const SAMPLE_RATE_HZ: i32 = 48_000;
+        const NUM_BANDS: usize = num_bands_for_rate(SAMPLE_RATE_HZ);
+
+        for num_render_channels in OPTIMIZATION_TEST_RENDER_CHANNELS {
+            for num_partitions in OPTIMIZATION_TEST_PARTITIONS {
+                let mut render_delay_buffer = RenderDelayBuffer::new(
+                    EchoCanceller3Config::default(),
+                    SAMPLE_RATE_HZ,
+                    num_render_channels,
+                );
+                let mut random_generator = Random::new(42);
+                let mut x = Block::new(NUM_BANDS, num_render_channels);
+                let mut s_c = FftData::default();
+                let mut s_neon = FftData::default();
+                let mut g = FftData::default();
+                let mut h_c = vec![vec![FftData::default(); num_render_channels]; num_partitions];
+                let mut h_neon =
+                    vec![vec![FftData::default(); num_render_channels]; num_partitions];
+
+                for k in 0..30 {
+                    randomize_block(&mut random_generator, &mut x);
+                    render_delay_buffer.insert(&x);
+                    if k == 0 {
+                        render_delay_buffer.reset();
+                    }
+                    render_delay_buffer.prepare_capture_processing();
+                }
+                let render_buffer = render_delay_buffer.render_buffer();
+
+                for (j, a) in g.re.iter_mut().enumerate() {
+                    *a = j as f32 / 10001.0;
+                }
+                for j in 1..FFT_LENGTH_BY_2 {
+                    g.im[j] = j as f32 / 20001.0;
+                }
+                g.im[0] = 0.0;
+                g.im[FFT_LENGTH_BY_2] = 0.0;
+
+                adapt_partitions_neon(&render_buffer, &g, num_partitions, &mut h_neon);
+                adapt_partitions(&render_buffer, &g, num_partitions, &mut h_c);
+                adapt_partitions_neon(&render_buffer, &g, num_partitions, &mut h_neon);
+                adapt_partitions(&render_buffer, &g, num_partitions, &mut h_c);
+
+                for p in 0..num_partitions {
+                    for ch in 0..num_render_channels {
+                        for j in 0..FFT_LENGTH_BY_2_PLUS_1 {
+                            assert_float_eq(h_c[p][ch].re[j], h_neon[p][ch].re[j]);
+                            assert_float_eq(h_c[p][ch].im[j], h_neon[p][ch].im[j]);
+                        }
+                    }
+                }
+
+                apply_filter_neon(&render_buffer, num_partitions, &h_neon, &mut s_neon);
+                apply_filter(&render_buffer, num_partitions, &h_c, &mut s_c);
+                for j in 0..FFT_LENGTH_BY_2_PLUS_1 {
+                    let tolerance = (s_c.re[j] * 0.00001).abs();
+                    assert!(
+                        (s_c.re[j] - s_neon.re[j]).abs() <= tolerance,
+                        "re[{j}]: {} vs {}",
+                        s_c.re[j],
+                        s_neon.re[j]
+                    );
+                    assert!(
+                        (s_c.im[j] - s_neon.im[j]).abs() <= tolerance,
+                        "im[{j}]: {} vs {}",
+                        s_c.im[j],
+                        s_neon.im[j]
+                    );
+                }
+            }
+        }
+    }
+
+    // Verifies that the optimized method for frequency response computation is
+    // bitexact to the reference counterpart.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn compute_frequency_response_neon_optimization() {
+        verify_compute_frequency_response_optimization(compute_frequency_response_neon);
+    }
+
+    // Verifies that the optimized methods for filter adaptation are bitexact to
+    // their reference counterparts.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn filter_adaptation_sse2_optimizations() {
+        if detect_sse2() {
+            verify_filter_adaptation_optimization(apply_filter_sse2, adapt_partitions_sse2);
+        }
+    }
+
+    // Verifies that the optimized methods for filter adaptation are bitexact to
+    // their reference counterparts.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn filter_adaptation_avx2_optimizations() {
+        if detect_avx2() {
+            verify_filter_adaptation_optimization(apply_filter_avx2, adapt_partitions_avx2);
+        }
+    }
+
+    // Verifies that the optimized method for frequency response computation is
+    // bitexact to the reference counterpart.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn compute_frequency_response_sse2_optimization() {
+        if detect_sse2() {
+            verify_compute_frequency_response_optimization(compute_frequency_response_sse2);
+        }
+    }
+
+    // Verifies that the optimized method for frequency response computation is
+    // bitexact to the reference counterpart.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn compute_frequency_response_avx2_optimization() {
+        if detect_avx2() {
+            verify_compute_frequency_response_optimization(compute_frequency_response_avx2);
+        }
+    }
+
     #[test]
     fn filter_statistics_access() {
         let optimization = detect_optimization();

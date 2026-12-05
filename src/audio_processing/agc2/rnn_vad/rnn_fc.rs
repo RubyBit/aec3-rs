@@ -222,4 +222,40 @@ mod tests {
         assert_eq!(2, fc.output().len());
         assert_eq!(2, fc.data().len());
     }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_fully_connected_layer() {
+        for cpu_features in get_cpu_features_to_test() {
+            let mut fc = FullyConnectedLayer::new(
+                INPUT_LAYER_INPUT_SIZE,
+                INPUT_LAYER_OUTPUT_SIZE,
+                input_dense_bias(),
+                input_dense_weights(),
+                ActivationFunction::TansigApproximated,
+                cpu_features,
+                "FC",
+            );
+
+            const NUM_TESTS: usize = 10000;
+            let mut durations_us = Vec::with_capacity(NUM_TESTS);
+            for _ in 0..NUM_TESTS {
+                let start = std::time::Instant::now();
+                fc.compute_output(&FULLY_CONNECTED_INPUT_VECTOR);
+                durations_us.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            // Same statistics as WebRTC's `test::PerformanceTimer`.
+            let n = durations_us.len() as f64;
+            let average = durations_us.iter().sum::<f64>() / n;
+            let variance = durations_us
+                .iter()
+                .map(|d| (d - average) * (d - average))
+                .sum::<f64>();
+            println!(
+                "CPU features: {cpu_features} | {} +/- {} ms",
+                average / 1000.0,
+                (variance / n).sqrt() / 1000.0
+            );
+        }
+    }
 }

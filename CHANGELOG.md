@@ -7,6 +7,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## UNRELEASED
 
+## [0.5.0] - 2026-12-05
+
+Brings default behaviour back in line with the WebRTC reference. Four of these
+differences were found by porting the reference's missing unit tests, which now
+pass unchanged. Outputs change, so expect different numbers from before.
+
+The capture graph now splits each frame into frequency bands once and merges
+once, as the reference does, which changes the AEC3 and noise suppression node
+APIs.
+
+### Added
+- `nodes::split` and `nodes::merge`: split full-band `AudioChunk`s into
+  frequency bands and merge them back.
+- `nodes::audio::SplitAudio`, the band-split frame the band-domain nodes
+  exchange, and its `SplitFormat`. `SplitFormat::for_streams` gives the
+  processing rate the reference would use for a capture and render pair.
+- `LinearPipelineHandles::split`, `merge` and `linear_merge`.
+
+### Changed
+- Breaking: the AEC3 node takes and returns band-split capture.
+  `nodes::aec3::builder(render_format, capture_format)` takes a `SplitFormat`
+  for the capture, and `capture_in`, `capture_out` and `linear_out` carry
+  `SplitAudio`. Render audio is still a full-band `AudioChunk`. Put a `split`
+  node before AEC3 and a `merge` node after the last band-domain node.
+- Breaking: the noise suppression node works on band-split audio.
+  `nodes::ns::builder` takes a `SplitFormat`, its ports carry `SplitAudio`, and
+  `with_analysis_input` takes the analysis input's `SplitFormat` instead of a
+  `bool`.
+- `pipelines::linear` splits once after the high-pass filter and merges once
+  before AGC2. At 32 and 48 kHz, capture used to be split and merged by the
+  high-pass, AEC3 and noise suppression nodes in turn. Each round trip adds
+  about 1 ms of delay at 48 kHz and band-edge distortion. AEC3 and noise
+  suppression now also run at the same rate (`SplitFormat::for_streams`). The
+  noise suppressor used to run at the capture rate even when AEC3 ran lower.
+- `pipelines::linear` noise suppression estimates noise from the capture before
+  echo removal, as the reference does, unless
+  `NsConfig::analyze_linear_aec_output_when_available` is set. It used to
+  estimate from the capture after echo removal.
+- Breaking: `HighPassFilter` uses the reference's three-stage cascade per rate:
+  a high-pass section plus two notch-like sections near DC. It previously used
+  a single 2nd-order Butterworth section with older coefficients. DC and very
+  low frequencies are now removed much more strongly; at 48 kHz, DC attenuation
+  went from 24.6 dB to above the reference's required 47.3 dB. Affects
+  `nodes::hpf` and the AEC3 echo reference filter
+  (`filter.high_pass_filter_echo_reference`).
+- Breaking: `agc2::input_volume_controller::Config::default()` sets
+  `target_range_max_dbfs` to `-12`, the reference default. It was `-30`, so the
+  input volume controller started lowering the microphone volume for speech
+  18 dB quieter than the reference does. Affects `nodes::agc2` and
+  `pipelines::linear` when the input volume controller is enabled.
+- Breaking: removed `Config::target_range_experimental_max_dbfs`, which has no
+  reference counterpart and was not read anywhere.
+- Breaking: `BlockDelayBuffer::new` takes the number of channels as its first
+  argument, as the reference does.
+- Breaking: `ThreeBandFilterBank` is the reference's current implementation:
+  10 polyphase filters with exact DCT constants and a fixed 480-sample frame.
+  `ThreeBandFilterBank::new()` no longer takes a length, and
+  `SplittingFilter::new` panics if asked for 3 bands with a frame other than 480
+  samples. Band-split output differs from 0.4 by float rounding only (about
+  1e-6 of peak). Analysis plus synthesis is about 7x faster, which makes the
+  default `pipelines::linear` 28% faster at 48 kHz mono and 35% faster at
+  48 kHz stereo.
+
+### Removed
+- Breaking: `audio_processing::sparse_fir_filter`. It was only used by the old
+  three-band filter bank, and the reference no longer has it.
+
+### Fixed
+- The high-pass filter node filters the full band at the stream rate, the
+  reference's default. It used to filter only the lowest 16 kHz band, with
+  coefficients for the full stream rate, so the cutoff was a third of the
+  intended frequency at 48 kHz and half at 32 kHz. A 40 Hz tone at 48 kHz was
+  attenuated by 1 dB instead of 85 dB, and at 32 kHz by 14 dB instead of 81 dB.
+  16 kHz was not affected. Affects `nodes::hpf` and `pipelines::linear`.
+- `BlockDelayBuffer` delays every channel. It delayed only channel 0, so with
+  multichannel capture and a non-zero `delay.fixed_capture_delay_samples`,
+  `EchoCanceller3` left channels 1+ misaligned with channel 0.
+- `MovingAverage` (the reference's `MovingAverageSpectrum`) averages over the
+  inputs seen so far until its window fills. It divided by the full window from
+  the first input, so after the echo canceller started or reset, the suppressor
+  and nearend detector saw spectra that were too low for the first few blocks.
+- `EchoRemoverMetrics`: the ERLE minimum and maximum in the report were stuck,
+  because their running floor started at 0 and their running ceiling at 1000.
+  Both now start at the opposite end of the range, as upstream fixed in
+  `86ef7fa`. Affects `erle_bands[*].min`/`max` and `erle_time_domain.min`/`max`.
+
+### Internal
+- Ported the reference's remaining applicable unit tests (134 new tests; see
+  `UPSTREAM_DIFF.md`, "Test parity"), plus an end-to-end test that the linear
+  filter converges through `BlockProcessor` with real delay estimation.
+
 ## [0.4.0] - 2026-09-16
 
 ### Added

@@ -4,7 +4,8 @@ use aec3::graph::{
     PacketMeta, ProcessCtx, QueueConfig, Runtime, SchedulePlan, Timestamp,
 };
 use aec3::nodes::{
-    aec3 as aec3_node, agc2, audio::AudioChunk, audio::AudioFormat, hpf, ns, resample, tap,
+    aec3 as aec3_node, agc2, audio::AudioChunk, audio::AudioFormat, audio::SplitFormat, hpf, merge,
+    ns, resample, split, tap,
 };
 use aec3::pipelines::linear;
 
@@ -227,17 +228,21 @@ fn graph_rejects_cycles() {
 #[test]
 fn graph_rejects_audio_format_mismatch_without_adapter() {
     let render = mono_format(48_000);
-    let capture = mono_format(48_000);
+    let capture = SplitFormat::new(48_000, 1);
     let mut graph = GraphBuilder::new();
     let aec = aec3_node::builder(render, capture)
         .export_linear_output(true)
         .add_to(&mut graph)
         .expect("aec node should build");
-    let hpf = hpf::builder(capture)
+    let suppressor = ns::builder(capture)
         .add_to(&mut graph)
-        .expect("hpf node should build");
+        .expect("ns node should build");
 
-    let err = graph.connect(aec.linear_out.expect("linear output enabled"), hpf.audio_in);
+    // The linear output is 16 kHz; the suppressor expects 48 kHz bands.
+    let err = graph.connect(
+        aec.linear_out.expect("linear output enabled"),
+        suppressor.audio_in,
+    );
     assert!(matches!(err, Err(GraphError::FormatMismatch { .. })));
 }
 
@@ -589,22 +594,32 @@ fn aec3_pipeline_supports_async_render_capture_and_side_inputs() {
             offset: 0.5,
         })
         .expect("custom node should register");
-    let aec = aec3_node::builder(format, format)
+    let split_format = SplitFormat::for_streams(format, Some(format));
+    let splitter = split::builder(format, split_format)
+        .add_to(&mut graph)
+        .expect("split node should build");
+    let aec = aec3_node::builder(format, split_format)
         .export_linear_output(true)
         .export_metrics(true)
         .add_to(&mut graph)
         .expect("aec node should build");
-    let suppressor = ns::builder(format)
-        .with_analysis_input(true)
+    let suppressor = ns::builder(split_format)
+        .with_analysis_input(SplitFormat::new(16_000, 1))
         .add_to(&mut graph)
         .expect("ns node should build");
+    let merger = merge::builder(split_format, format)
+        .add_to(&mut graph)
+        .expect("merge node should build");
 
     graph
         .connect(mic, custom.input)
         .expect("mic should connect");
     graph
-        .connect(custom.output, aec.capture_in)
+        .connect(custom.output, splitter.audio_in)
         .expect("custom node should connect");
+    graph
+        .connect(splitter.audio_out, aec.capture_in)
+        .expect("split should connect");
     graph
         .connect(render, aec.render_in)
         .expect("render should connect");
@@ -618,7 +633,10 @@ fn aec3_pipeline_supports_async_render_capture_and_side_inputs() {
         )
         .expect("linear output should connect");
     graph
-        .connect(suppressor.audio_out, output)
+        .connect(suppressor.audio_out, merger.audio_in)
+        .expect("merge should connect");
+    graph
+        .connect(merger.audio_out, output)
         .expect("output should connect");
     graph
         .connect(aec.metrics_out.expect("metrics enabled"), metrics_sink)
@@ -1000,15 +1018,28 @@ fn aec3_node_capture_output_usage_port_reaches_the_suppressor() {
         let capture = graph.source::<AudioChunk>("capture");
         let usage = graph.source::<bool>("capture_output_used");
         let output = graph.sink::<AudioChunk>("output", QueueConfig::audio_default());
-        let node = aec3_node::builder(format, format)
+        let split_format = SplitFormat::new(16_000, 1);
+        let splitter = split::builder(format, split_format)
+            .add_to(&mut graph)
+            .expect("split builds");
+        let node = aec3_node::builder(format, split_format)
             .add_to(&mut graph)
             .expect("node builds");
+        let merger = merge::builder(split_format, format)
+            .add_to(&mut graph)
+            .expect("merge builds");
         graph.connect(render, node.render_in).expect("render");
-        graph.connect(capture, node.capture_in).expect("capture");
+        graph.connect(capture, splitter.audio_in).expect("capture");
+        graph
+            .connect(splitter.audio_out, node.capture_in)
+            .expect("split");
         graph
             .connect(usage, node.capture_output_used_in)
             .expect("usage");
-        graph.connect(node.capture_out, output).expect("output");
+        graph
+            .connect(node.capture_out, merger.audio_in)
+            .expect("merge");
+        graph.connect(merger.audio_out, output).expect("output");
 
         let mut runtime = Runtime::new(graph.build().expect("graph builds")).expect("runtime");
         runtime
@@ -1070,4 +1101,121 @@ fn aec3_node_capture_output_usage_port_reaches_the_suppressor() {
         energy(&unused),
         energy(&used)
     );
+}
+
+fn run_chain(
+    graph: GraphBuilder,
+    source: aec3::graph::Source<AudioChunk>,
+    sink: aec3::graph::Sink<AudioChunk>,
+    format: AudioFormat,
+    frames: u64,
+    signal: impl Fn(usize) -> f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut runtime = Runtime::new(graph.build().expect("graph builds")).expect("runtime");
+    let n = format.sample_count();
+    let mut input = Vec::new();
+    let mut output = Vec::new();
+    for k in 0..frames {
+        let samples: Vec<f32> = (0..n).map(|i| signal(k as usize * n + i)).collect();
+        runtime
+            .push(
+                source,
+                Packet {
+                    meta: PacketMeta {
+                        sequence: Some(k),
+                        ..PacketMeta::default()
+                    },
+                    payload: AudioChunk::from_interleaved(format, &samples),
+                },
+            )
+            .expect("push");
+        runtime.run_until_stalled().expect("run");
+        let packet = runtime.try_pull(sink).expect("pull").expect("output");
+        input.extend_from_slice(&samples);
+        output.extend_from_slice(packet.payload().samples());
+    }
+    (input, output)
+}
+
+fn tone_level_db(samples: &[f32], freq_hz: f32, sample_rate_hz: f32) -> f32 {
+    let w = 2.0 * std::f64::consts::PI * freq_hz as f64 / sample_rate_hz as f64;
+    let coeff = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &v in samples {
+        let s0 = v as f64 + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (10.0 * (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(1e-30).log10()) as f32
+}
+
+// The high-pass filter runs on the full band at the stream rate, as the
+// reference does by default. It used to run 48 kHz coefficients on the lowest
+// 16 kHz band, which put the cutoff a third of the way down and let 40 Hz
+// through almost untouched.
+#[test]
+fn high_pass_node_removes_low_frequencies_at_every_rate() {
+    for rate in [16_000u32, 32_000, 48_000] {
+        let format = mono_format(rate);
+        let mut graph = GraphBuilder::new();
+        let source = graph.source::<AudioChunk>("in");
+        let sink = graph.sink::<AudioChunk>("out", QueueConfig::audio_default());
+        let filter = hpf::builder(format).add_to(&mut graph).expect("hpf");
+        graph.connect(source, filter.audio_in).expect("in");
+        graph.connect(filter.audio_out, sink).expect("out");
+
+        let fs = rate as f32;
+        let (input, output) = run_chain(graph, source, sink, format, 200, |t| {
+            let t = t as f32 / fs;
+            0.2 * (2.0 * std::f32::consts::PI * 40.0 * t).sin()
+                + 0.2 * (2.0 * std::f32::consts::PI * 1_000.0 * t).sin()
+        });
+        let half = input.len() / 2;
+        let low =
+            tone_level_db(&output[half..], 40.0, fs) - tone_level_db(&input[half..], 40.0, fs);
+        let mid = tone_level_db(&output[half..], 1_000.0, fs)
+            - tone_level_db(&input[half..], 1_000.0, fs);
+        assert!(low < -40.0, "{rate} Hz: 40 Hz only attenuated {low} dB");
+        assert!(mid.abs() < 1.0, "{rate} Hz: 1 kHz changed by {mid} dB");
+    }
+}
+
+#[test]
+fn split_and_merge_round_trip() {
+    for rate in [16_000u32, 32_000, 48_000] {
+        let format = AudioFormat::ten_ms(rate, 2);
+        let split_format = SplitFormat::new(rate, 2);
+        let mut graph = GraphBuilder::new();
+        let source = graph.source::<AudioChunk>("in");
+        let sink = graph.sink::<AudioChunk>("out", QueueConfig::audio_default());
+        let splitter = split::builder(format, split_format)
+            .add_to(&mut graph)
+            .expect("split");
+        let merger = merge::builder(split_format, format)
+            .add_to(&mut graph)
+            .expect("merge");
+        graph.connect(source, splitter.audio_in).expect("in");
+        graph
+            .connect(splitter.audio_out, merger.audio_in)
+            .expect("bands");
+        graph.connect(merger.audio_out, sink).expect("out");
+
+        // A 500 Hz tone, well inside the lowest band, on both channels.
+        let fs = rate as f32;
+        let (input, output) = run_chain(graph, source, sink, format, 50, |t| {
+            0.25 * (2.0 * std::f32::consts::PI * 500.0 * (t / 2) as f32 / fs).sin()
+        });
+        if rate == 16_000 {
+            // One band: nothing to split, so the audio passes through exactly.
+            assert_eq!(input, output);
+        } else {
+            let half = input.len() / 2;
+            let change = tone_level_db(&output[half..], 500.0, fs * 2.0)
+                - tone_level_db(&input[half..], 500.0, fs * 2.0);
+            assert!(
+                change.abs() < 0.5,
+                "{rate} Hz: 500 Hz changed by {change} dB"
+            );
+        }
+    }
 }

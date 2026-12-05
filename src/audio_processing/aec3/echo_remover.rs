@@ -172,6 +172,11 @@ impl EchoRemover {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn aec_state(&self) -> &AecState {
+        &self.aec_state
+    }
+
     pub fn metrics_report(&self) -> Option<&EchoRemoverMetricsReport> {
         if self.metrics.metrics_reported() {
             Some(self.metrics.report())
@@ -665,6 +670,45 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // Verifies the check for the samplerate.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    #[should_panic]
+    fn wrong_sample_rate() {
+        let _ = EchoRemover::new(EchoCanceller3Config::default(), 8001, 1, 1);
+    }
+
+    // Verifies the check for the number of capture bands.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    fn wrong_capture_num_bands() {
+        let delay_estimate: Option<DelayEstimate> = None;
+        for rate in [16_000, 32_000, 48_000] {
+            let mut remover = EchoRemover::new(EchoCanceller3Config::default(), rate, 1, 1);
+            let render_buffer = RenderDelayBuffer::new(EchoCanceller3Config::default(), rate, 1);
+            let wrong_rate = if rate == 48_000 {
+                16_000
+            } else {
+                rate + 16_000
+            };
+            let mut capture = Block::new(num_bands_for_rate(wrong_rate), 1);
+            let echo_path_variability =
+                EchoPathVariability::new(false, DelayAdjustment::None, false);
+            let render_view = render_buffer.render_buffer();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                remover.process_capture(
+                    echo_path_variability,
+                    false,
+                    delay_estimate,
+                    &render_view,
+                    None,
+                    &mut capture,
+                )
+            }));
+            assert!(result.is_err(), "Sample rate: {rate}");
         }
     }
 }

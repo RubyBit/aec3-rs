@@ -195,4 +195,157 @@ mod tests {
             assert!((out - expected).abs() < 1e-6);
         }
     }
+
+    fn mixing_config(
+        downmix: bool,
+        adaptive_selection: bool,
+        excitation_limit: f32,
+        prefer_first_two_channels: bool,
+    ) -> AlignmentMixing {
+        AlignmentMixing {
+            downmix,
+            adaptive_selection,
+            activity_power_threshold: excitation_limit,
+            prefer_first_two_channels,
+        }
+    }
+
+    #[test]
+    fn general_adaptive_mode() {
+        const CHANNEL_OFFSET: usize = 100;
+        const MAX_CHANNELS_TO_TEST: usize = 8;
+        const STRONGEST_SIGNAL_SCALING: f32 = (MAX_CHANNELS_TO_TEST * CHANNEL_OFFSET * 100) as f32;
+
+        for initial_silence in [false, true] {
+            for huge_activity_threshold in [false, true] {
+                for prefer_first_two_channels in [false, true] {
+                    for num_channels in 2..8 {
+                        for strongest_ch in 0..num_channels {
+                            let trace = format!(
+                                "Initial silence: {initial_silence}, \
+                                 Huge activity threshold: {huge_activity_threshold}, \
+                                 Prefer first two channels: {prefer_first_two_channels}, \
+                                 Number of channels: {num_channels}, \
+                                 Strongest channel: {strongest_ch}"
+                            );
+                            let excitation_limit = if huge_activity_threshold {
+                                1_000_000_000.0
+                            } else {
+                                0.001
+                            };
+                            let mut am = AlignmentMixer::new(
+                                num_channels,
+                                mixing_config(
+                                    false,
+                                    true,
+                                    excitation_limit,
+                                    prefer_first_two_channels,
+                                ),
+                            );
+
+                            let mut x = Block::new(1, num_channels);
+                            if initial_silence {
+                                let mut y = [0.0f32; BLOCK_SIZE];
+                                for _ in 0..10 * NUM_BLOCKS_PER_SECOND {
+                                    am.produce_output(&x, &mut y);
+                                }
+                            }
+
+                            for frame in 0..2 * NUM_BLOCKS_PER_SECOND {
+                                let channel_value = |frame_index: usize, channel_index: usize| {
+                                    (frame_index + channel_index * CHANNEL_OFFSET) as f32
+                                };
+
+                                for ch in 0..num_channels {
+                                    let scaling = if ch == strongest_ch {
+                                        STRONGEST_SIGNAL_SCALING
+                                    } else {
+                                        1.0
+                                    };
+                                    x.view_mut(0, ch).fill(channel_value(frame, ch) * scaling);
+                                }
+
+                                let mut y = [-1.0f32; BLOCK_SIZE];
+                                am.produce_output(&x, &mut y);
+
+                                if frame > NUM_BLOCKS_PER_SECOND {
+                                    if !prefer_first_two_channels || huge_activity_threshold {
+                                        let expected = x.view(0, strongest_ch)[0];
+                                        assert!(
+                                            y.iter().all(|&v| v == expected),
+                                            "{trace}, frame {frame}"
+                                        );
+                                    } else {
+                                        let left_or_right_chosen =
+                                            (0..2).any(|ch| y == *x.view(0, ch));
+                                        assert!(left_or_right_chosen, "{trace}, frame {frame}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn downmix_mode() {
+        for num_channels in 1..8 {
+            let mut am = AlignmentMixer::new(num_channels, mixing_config(true, false, 1.0, false));
+
+            let mut x = Block::new(1, num_channels);
+            let channel_value =
+                |frame_index: usize, channel_index: usize| (frame_index + channel_index) as f32;
+            for frame in 0..10 {
+                for ch in 0..num_channels {
+                    x.view_mut(0, ch).fill(channel_value(frame, ch));
+                }
+
+                let mut y = [-1.0f32; BLOCK_SIZE];
+                am.produce_output(&x, &mut y);
+
+                let mut expected_mixed_value = 0.0f32;
+                for ch in 0..num_channels {
+                    expected_mixed_value += channel_value(frame, ch);
+                }
+                expected_mixed_value *= 1.0 / num_channels as f32;
+
+                assert!(
+                    y.iter().all(|&v| v == expected_mixed_value),
+                    "num_channels {num_channels}, frame {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_mode() {
+        for num_channels in 1..8 {
+            let mut am = AlignmentMixer::new(num_channels, mixing_config(false, false, 1.0, false));
+
+            let mut x = Block::new(1, num_channels);
+            let channel_value =
+                |frame_index: usize, channel_index: usize| (frame_index + channel_index) as f32;
+            for frame in 0..10 {
+                for ch in 0..num_channels {
+                    x.view_mut(0, ch).fill(channel_value(frame, ch));
+                }
+
+                let mut y = [-1.0f32; BLOCK_SIZE];
+                am.produce_output(&x, &mut y);
+                let expected = x.view(0, 0)[0];
+                assert!(
+                    y.iter().all(|&v| v == expected),
+                    "num_channels {num_channels}, frame {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_num_channels() {
+        let _ = AlignmentMixer::new(0, mixing_config(false, false, 1.0, false));
+    }
 }

@@ -184,6 +184,43 @@ mod tests {
         }
     }
 
+    // Generates the values for the array named `OPUS_BAND_WEIGHTS_24_KHZ_20_MS`,
+    // which is the array of FFT coefficient weights for the Opus scale
+    // triangular filters.
+    fn compute_triangular_filters_weights() -> Vec<f32> {
+        let v = get_opus_scale_num_bins_24khz_20ms();
+        let num_weights: usize = v.iter().sum();
+        let mut weights = vec![0.0f32; num_weights];
+        let mut next_fft_coeff_index = 0;
+        for &band_size in &v {
+            for j in 0..band_size {
+                weights[next_fft_coeff_index + j] = j as f32 / band_size as f32;
+            }
+            next_fft_coeff_index += band_size;
+        }
+        weights
+    }
+
+    // Checks that the computed triangular filters weights for the Opus scale
+    // are monotonic withing each Opus band. This test should only be enabled
+    // when `compute_triangular_filters_weights()` is changed and
+    // `OPUS_BAND_WEIGHTS_24_KHZ_20_MS` is updated accordingly.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    fn test_opus_scale_weights() {
+        let weights = compute_triangular_filters_weights();
+        let mut i = 0;
+        for band_size in get_opus_scale_num_bins_24khz_20ms() {
+            let band_weights = &weights[i..i + band_size];
+            let mut prev = -1.0f32;
+            for &weight in band_weights {
+                assert!(prev < weight, "band_size={band_size}, {prev} >= {weight}");
+                prev = weight;
+            }
+            i += band_size;
+        }
+    }
+
     #[test]
     fn spectral_correlator_valid_output() {
         let mut input = vec![1.0f32; FRAME_SIZE_20_MS_24_KHZ];

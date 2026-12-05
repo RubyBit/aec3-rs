@@ -159,4 +159,95 @@ mod tests {
             assert!(output_power <= 0.01 * input_power);
         }
     }
+
+    const DOWN_SAMPLING_FACTORS: [usize; 2] = [4, 8];
+    const NUM_STARTUP_BLOCKS: usize = 50;
+    const NUM_BLOCKS: usize = 1000;
+
+    /// Returns `(input_power, output_power)`.
+    fn produce_decimated_sinusoidal_output_power(
+        sample_rate_hz: i32,
+        down_sampling_factor: usize,
+        sinusoidal_frequency_hz: f32,
+    ) -> (f32, f32) {
+        let mut input = vec![0.0f32; BLOCK_SIZE * NUM_BLOCKS];
+        let sub_block_size = BLOCK_SIZE / down_sampling_factor;
+
+        // Produce a sinusoid of the specified frequency.
+        for (k, sample) in input.iter_mut().enumerate() {
+            *sample = 32767.0
+                * (2.0 * std::f32::consts::PI * sinusoidal_frequency_hz * k as f32
+                    / sample_rate_hz as f32)
+                    .sin();
+        }
+
+        let mut decimator = Decimator::new(down_sampling_factor);
+        let mut output = vec![0.0f32; sub_block_size * NUM_BLOCKS];
+
+        for k in 0..NUM_BLOCKS {
+            let mut sub_block = vec![0.0f32; sub_block_size];
+            decimator.decimate(&input[k * BLOCK_SIZE..(k + 1) * BLOCK_SIZE], &mut sub_block);
+
+            output[k * sub_block_size..(k + 1) * sub_block_size].copy_from_slice(&sub_block);
+        }
+
+        const { assert!(NUM_BLOCKS > NUM_STARTUP_BLOCKS) };
+        let input_to_evaluate = &input[NUM_STARTUP_BLOCKS * BLOCK_SIZE..];
+        let output_to_evaluate = &output[NUM_STARTUP_BLOCKS * sub_block_size..];
+        let input_power = input_to_evaluate.iter().fold(0.0f32, |acc, v| acc + v * v)
+            / input_to_evaluate.len() as f32;
+        let output_power = output_to_evaluate.iter().fold(0.0f32, |acc, v| acc + v * v)
+            / output_to_evaluate.len() as f32;
+        (input_power, output_power)
+    }
+
+    // Verifies that there is little aliasing from upper frequencies in the
+    // downsampling.
+    #[test]
+    fn no_leakage_from_upper_frequencies() {
+        for rate in [16_000, 32_000, 48_000] {
+            for down_sampling_factor in DOWN_SAMPLING_FACTORS {
+                let (input_power, output_power) = produce_decimated_sinusoidal_output_power(
+                    rate,
+                    down_sampling_factor,
+                    3.0 / 8.0 * rate as f32,
+                );
+                assert!(
+                    0.0001 * input_power > output_power,
+                    "Sample rate: {rate}, factor {down_sampling_factor}: \
+                     input {input_power}, output {output_power}"
+                );
+            }
+        }
+    }
+
+    // Verifies the check for the input size.
+    #[test]
+    #[should_panic]
+    fn wrong_input_size() {
+        let mut decimator = Decimator::new(4);
+        let x = vec![0.0f32; BLOCK_SIZE - 1];
+        let mut x_downsampled = [0.0f32; BLOCK_SIZE / 4];
+        decimator.decimate(&x, &mut x_downsampled);
+    }
+
+    // Verifies the check for non-null output parameter. Upstream passes an empty
+    // span; an empty slice is the Rust equivalent.
+    #[test]
+    #[should_panic]
+    fn null_output() {
+        let mut decimator = Decimator::new(4);
+        let x = vec![0.0f32; BLOCK_SIZE];
+        decimator.decimate(&x, &mut []);
+    }
+
+    // Verifies the check for the output size.
+    #[test]
+    #[should_panic]
+    fn wrong_output_size() {
+        let mut decimator = Decimator::new(4);
+        let x = vec![0.0f32; BLOCK_SIZE];
+        let mut x_downsampled = [0.0f32; BLOCK_SIZE / 4 - 1];
+        decimator.decimate(&x, &mut x_downsampled);
+    }
 }

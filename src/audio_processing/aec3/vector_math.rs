@@ -323,6 +323,7 @@ unsafe fn accumulate_neon_impl(x: &[f32], z: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_processing::aec3::aec3_common::FFT_LENGTH_BY_2_PLUS_1;
 
     fn optimizations_to_test() -> [Aec3Optimization; 4] {
         [
@@ -374,6 +375,211 @@ mod tests {
             let mut actual = [0.5f32; 9];
             VectorMath::new(optimization).accumulate(&x, &mut actual);
             assert_eq!(actual, expected, "optimization={optimization:?}");
+        }
+    }
+
+    /// gtest's `EXPECT_FLOAT_EQ`: the two values are within 4 ULPs.
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    fn assert_float_eq(expected: f32, actual: f32) {
+        fn biased(x: f32) -> u32 {
+            let bits = x.to_bits();
+            if bits & 0x8000_0000 != 0 {
+                (!bits).wrapping_add(1)
+            } else {
+                bits | 0x8000_0000
+            }
+        }
+        assert!(
+            !expected.is_nan()
+                && !actual.is_nan()
+                && biased(expected).abs_diff(biased(actual)) <= 4,
+            "expected {expected} == {actual} within 4 ULPs"
+        );
+    }
+
+    /// Runs `Sqrt` on the upstream input with the scalar path and with
+    /// `optimization`, returning `(x, z, z_optimized)`.
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    fn run_sqrt(
+        optimization: Aec3Optimization,
+    ) -> (
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+    ) {
+        let mut x = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        for (k, x_k) in x.iter_mut().enumerate() {
+            *x_k = (2.0f32 / 3.0) * k as f32;
+        }
+        let mut z = x;
+        VectorMath::new(Aec3Optimization::None).sqrt(&mut z);
+        let mut z_optimized = x;
+        VectorMath::new(optimization).sqrt(&mut z_optimized);
+        (x, z, z_optimized)
+    }
+
+    /// Runs `Multiply` on the upstream inputs with the scalar path and with
+    /// `optimization`, returning `(x, y, z, z_optimized)`.
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    fn run_multiply(
+        optimization: Aec3Optimization,
+    ) -> (
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+    ) {
+        let mut x = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        let mut y = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        for k in 0..x.len() {
+            x[k] = k as f32;
+            y[k] = (2.0f32 / 3.0) * k as f32;
+        }
+        let mut z = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        let mut z_optimized = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        VectorMath::new(Aec3Optimization::None).multiply(&x, &y, &mut z);
+        VectorMath::new(optimization).multiply(&x, &y, &mut z_optimized);
+        (x, y, z, z_optimized)
+    }
+
+    /// Runs `Accumulate` on the upstream inputs with the scalar path and with
+    /// `optimization`, returning `(x, z, z_optimized)`.
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    fn run_accumulate(
+        optimization: Aec3Optimization,
+    ) -> (
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+        [f32; FFT_LENGTH_BY_2_PLUS_1],
+    ) {
+        let mut x = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        let mut z = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        for k in 0..x.len() {
+            x[k] = k as f32;
+            z[k] = 2.0 * k as f32;
+        }
+        let mut z_optimized = z;
+        VectorMath::new(Aec3Optimization::None).accumulate(&x, &mut z);
+        VectorMath::new(optimization).accumulate(&x, &mut z_optimized);
+        (x, z, z_optimized)
+    }
+
+    // Port of VectorMath.Sqrt (NEON).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_sqrt() {
+        let (x, z, z_neon) = run_sqrt(Aec3Optimization::Neon);
+        for k in 0..z.len() {
+            assert!((z[k] - z_neon[k]).abs() <= 0.0001, "k={k}");
+            assert!((x[k].sqrt() - z_neon[k]).abs() <= 0.0001, "k={k}");
+        }
+    }
+
+    // Port of VectorMath.Multiply (NEON).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_multiply() {
+        let (x, y, z, z_neon) = run_multiply(Aec3Optimization::Neon);
+        for k in 0..z.len() {
+            assert_float_eq(z[k], z_neon[k]);
+            assert_float_eq(x[k] * y[k], z_neon[k]);
+        }
+    }
+
+    // Port of VectorMath.Accumulate (NEON).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_accumulate() {
+        let (x, z, z_neon) = run_accumulate(Aec3Optimization::Neon);
+        for k in 0..z.len() {
+            assert_float_eq(z[k], z_neon[k]);
+            assert_float_eq(x[k] + 2.0 * x[k], z_neon[k]);
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn sse2_sqrt() {
+        if detect_sse2() {
+            let (x, z, z_sse2) = run_sqrt(Aec3Optimization::Sse2);
+            assert_eq!(z, z_sse2);
+            for k in 0..z.len() {
+                assert_float_eq(z[k], z_sse2[k]);
+                assert_float_eq(x[k].sqrt(), z_sse2[k]);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_sqrt() {
+        if detect_avx2() {
+            let (x, z, z_avx2) = run_sqrt(Aec3Optimization::Avx2);
+            assert_eq!(z, z_avx2);
+            for k in 0..z.len() {
+                assert_float_eq(z[k], z_avx2[k]);
+                assert_float_eq(x[k].sqrt(), z_avx2[k]);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn sse2_multiply() {
+        if detect_sse2() {
+            let (x, y, z, z_sse2) = run_multiply(Aec3Optimization::Sse2);
+            for k in 0..z.len() {
+                assert_float_eq(z[k], z_sse2[k]);
+                assert_float_eq(x[k] * y[k], z_sse2[k]);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_multiply() {
+        if detect_avx2() {
+            let (x, y, z, z_avx2) = run_multiply(Aec3Optimization::Avx2);
+            for k in 0..z.len() {
+                assert_float_eq(z[k], z_avx2[k]);
+                assert_float_eq(x[k] * y[k], z_avx2[k]);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn sse2_accumulate() {
+        if detect_sse2() {
+            let (x, z, z_sse2) = run_accumulate(Aec3Optimization::Sse2);
+            for k in 0..z.len() {
+                assert_float_eq(z[k], z_sse2[k]);
+                assert_float_eq(x[k] + 2.0 * x[k], z_sse2[k]);
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_accumulate() {
+        if detect_avx2() {
+            let (x, z, z_avx2) = run_accumulate(Aec3Optimization::Avx2);
+            for k in 0..z.len() {
+                assert_float_eq(z[k], z_avx2[k]);
+                assert_float_eq(x[k] + 2.0 * x[k], z_avx2[k]);
+            }
         }
     }
 }

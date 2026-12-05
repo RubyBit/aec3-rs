@@ -185,4 +185,90 @@ mod tests {
             assert_eq!(expected, actual, "optimization={optimization:?}");
         }
     }
+
+    /// Mirrors gtest's `EXPECT_FLOAT_EQ`: equal to within 4 ULPs.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    fn assert_float_eq(expected: f32, actual: f32) {
+        fn biased(x: f32) -> u32 {
+            let bits = x.to_bits();
+            if bits & 0x8000_0000 != 0 {
+                (!bits).wrapping_add(1)
+            } else {
+                bits | 0x8000_0000
+            }
+        }
+        assert!(
+            !expected.is_nan()
+                && !actual.is_nan()
+                && biased(expected).abs_diff(biased(actual)) <= 4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    fn h2_for_optimization_tests() -> Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]> {
+        const NUM_PARTITIONS: usize = 12;
+        let mut h2 = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; NUM_PARTITIONS];
+        for (j, partition) in h2.iter_mut().enumerate() {
+            for (k, value) in partition.iter_mut().enumerate() {
+                *value = k as f32 + j as f32 / 3.0;
+            }
+        }
+        h2
+    }
+
+    // Verifies that the optimized method for echo return loss computation is
+    // bitexact to the reference counterpart.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn update_erl_neon_optimization() {
+        let h2 = h2_for_optimization_tests();
+        let mut erl = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+        let mut erl_neon = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+
+        erl_computer(&h2, &mut erl);
+        compute_erl_neon(&h2, &mut erl_neon);
+
+        for j in 0..erl.len() {
+            assert_float_eq(erl[j], erl_neon[j]);
+        }
+    }
+
+    // Verifies that the optimized method for echo return loss computation is
+    // bitexact to the reference counterpart.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn update_erl_sse2_optimization() {
+        if detect_sse2() {
+            let h2 = h2_for_optimization_tests();
+            let mut erl = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+            let mut erl_sse2 = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+
+            erl_computer(&h2, &mut erl);
+            compute_erl_sse2(&h2, &mut erl_sse2);
+
+            for j in 0..erl.len() {
+                assert_float_eq(erl[j], erl_sse2[j]);
+            }
+        }
+    }
+
+    // Verifies that the optimized method for echo return loss computation is
+    // bitexact to the reference counterpart.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn update_erl_avx2_optimization() {
+        if detect_avx2() {
+            let h2 = h2_for_optimization_tests();
+            let mut erl = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+            let mut erl_avx2 = [0.0f32; FFT_LENGTH_BY_2_PLUS_1];
+
+            erl_computer(&h2, &mut erl);
+            compute_erl_avx2(&h2, &mut erl_avx2);
+
+            for j in 0..erl.len() {
+                assert_float_eq(erl[j], erl_avx2[j]);
+            }
+        }
+    }
 }

@@ -551,6 +551,62 @@ mod tests {
         }
     }
 
+    // Checks that the result of `compute_pitch_period_48khz()` does not depend
+    // on the order of the input pitch candidates, on the reference test data.
+    #[test]
+    fn compute_pitch_period_48khz_order_does_not_matter() {
+        let candidate_sets = [
+            CandidatePitchPeriods {
+                best: 0,
+                second_best: 2,
+            },
+            CandidatePitchPeriods {
+                best: 260,
+                second_best: 284,
+            },
+            CandidatePitchPeriods {
+                best: 280,
+                second_best: 284,
+            },
+            CandidatePitchPeriods {
+                best: INITIAL_NUM_LAGS_24_KHZ as i32 - 2,
+                second_best: INITIAL_NUM_LAGS_24_KHZ as i32 - 1,
+            },
+        ];
+        let test_data = PitchTestData::new();
+        for cpu_features in cpu_features_to_test() {
+            for pitch_candidates in candidate_sets {
+                let swapped_pitch_candidates = CandidatePitchPeriods {
+                    best: pitch_candidates.second_best,
+                    second_best: pitch_candidates.best,
+                };
+                let mut y_energy = [0.0f32; REFINE_NUM_LAGS_24_KHZ];
+                compute_sliding_frame_square_energies_24khz(
+                    test_data.pitch_buffer_24khz_view(),
+                    &mut y_energy,
+                    cpu_features,
+                );
+                assert_eq!(
+                    compute_pitch_period_48khz(
+                        test_data.pitch_buffer_24khz_view(),
+                        &y_energy,
+                        pitch_candidates,
+                        cpu_features,
+                    ),
+                    compute_pitch_period_48khz(
+                        test_data.pitch_buffer_24khz_view(),
+                        &y_energy,
+                        swapped_pitch_candidates,
+                        cpu_features,
+                    ),
+                    "cpu_features={cpu_features}, candidates=({}, {})",
+                    pitch_candidates.best,
+                    pitch_candidates.second_best
+                );
+            }
+        }
+    }
+
     #[test]
     fn compute_extended_pitch_period_48khz_output_is_valid() {
         let pitch = make_synthetic_pitch_buffer();

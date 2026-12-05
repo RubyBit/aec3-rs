@@ -419,4 +419,188 @@ mod tests {
             }
         }
     }
+
+    /// Port of the upstream `ResidualEchoEstimatorTest` fixture. Upstream
+    /// also passes `y`, `e` and `E2` to `Estimate`; only the neural estimator
+    /// reads them, so they are omitted here.
+    struct ResidualEchoEstimatorFixture {
+        estimator: ResidualEchoEstimator,
+        aec_state: AecState,
+        render_delay_buffer: RenderDelayBuffer,
+        e2_main: Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]>,
+        s2_linear: Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]>,
+        y2: Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]>,
+        r2: Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]>,
+        r2_unbounded: Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]>,
+        x: Block,
+        h2: Vec<Vec<[f32; FFT_LENGTH_BY_2_PLUS_1]>>,
+        h: Vec<Vec<f32>>,
+        random_generator: Random,
+        output: Vec<SubtractorOutput>,
+        delay_estimate: Option<DelayEstimate>,
+        first_frame: bool,
+    }
+
+    impl ResidualEchoEstimatorFixture {
+        const SAMPLE_RATE_HZ: i32 = 48_000;
+
+        fn new(
+            num_render_channels: usize,
+            num_capture_channels: usize,
+            config: &EchoCanceller3Config,
+        ) -> Self {
+            let mut h2 = vec![vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; 10]; num_capture_channels];
+            for h2_ch in &mut h2 {
+                for h2_k in h2_ch.iter_mut() {
+                    h2_k.fill(0.01);
+                }
+                h2_ch[2].fill(10.0);
+                h2_ch[2][0] = 0.1;
+            }
+
+            let mut output = vec![SubtractorOutput::default(); num_capture_channels];
+            for subtractor_output in &mut output {
+                subtractor_output.reset();
+                subtractor_output.s_main.fill(100.0);
+            }
+
+            const LEVEL: f32 = 10.0;
+            let mut s2_linear = vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels];
+            s2_linear[0].fill(LEVEL);
+
+            Self {
+                estimator: ResidualEchoEstimator::new(config.clone(), num_render_channels),
+                aec_state: AecState::new(config.clone(), num_capture_channels),
+                render_delay_buffer: RenderDelayBuffer::new(
+                    config.clone(),
+                    Self::SAMPLE_RATE_HZ,
+                    num_render_channels,
+                ),
+                e2_main: vec![[LEVEL; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels],
+                s2_linear,
+                y2: vec![[LEVEL; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels],
+                r2: vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels],
+                r2_unbounded: vec![[0.0f32; FFT_LENGTH_BY_2_PLUS_1]; num_capture_channels],
+                x: Block::new(num_bands_for_rate(Self::SAMPLE_RATE_HZ), num_render_channels),
+                h2,
+                h: vec![
+                    vec![0.0f32; get_time_domain_length(config.filter.main.length_blocks)];
+                    num_capture_channels
+                ],
+                random_generator: Random::new(42),
+                output,
+                delay_estimate: None,
+                first_frame: true,
+            }
+        }
+
+        fn run_one_frame(&mut self, dominant_nearend: bool) {
+            randomize_sample_vector(&mut self.random_generator, self.x.view_mut(0, 0));
+            self.render_delay_buffer.insert(&self.x);
+            if self.first_frame {
+                self.render_delay_buffer.reset();
+                self.first_frame = false;
+            }
+            self.render_delay_buffer.prepare_capture_processing();
+
+            let render_buffer = self.render_delay_buffer.render_buffer();
+            self.aec_state.update(
+                self.delay_estimate,
+                &self.h2,
+                &self.h,
+                &render_buffer,
+                &self.e2_main,
+                &self.y2,
+                &self.output,
+            );
+
+            self.estimator.estimate(
+                &self.aec_state,
+                &render_buffer,
+                &self.s2_linear,
+                &self.y2,
+                dominant_nearend,
+                &mut self.r2,
+                &mut self.r2_unbounded,
+            );
+        }
+
+        fn r2(&self) -> &[[f32; FFT_LENGTH_BY_2_PLUS_1]] {
+            &self.r2
+        }
+    }
+
+    // Port of ResidualEchoEstimatorMultiChannel.ReverbTest.
+    #[test]
+    fn reverb_test() {
+        const EPSILON: f32 = 1e-4;
+        let num_render_channels = 1;
+        let num_capture_channels = 1;
+        let n_frames = 100usize;
+
+        let mut reference_config = EchoCanceller3Config::default();
+        reference_config.ep_strength.default_len = 0.95;
+        reference_config.ep_strength.nearend_len = 0.95;
+        let mut config_use_nearend_len = reference_config.clone();
+        config_use_nearend_len.ep_strength.default_len = 0.95;
+        config_use_nearend_len.ep_strength.nearend_len = 0.83;
+
+        let mut reference_residual_echo_estimator_test = ResidualEchoEstimatorFixture::new(
+            num_render_channels,
+            num_capture_channels,
+            &reference_config,
+        );
+        let mut use_nearend_len_residual_echo_estimator_test = ResidualEchoEstimatorFixture::new(
+            num_render_channels,
+            num_capture_channels,
+            &config_use_nearend_len,
+        );
+
+        let mut acum_energy_reference_r2 = vec![0.0f32; num_capture_channels];
+        let mut acum_energy_r2 = vec![0.0f32; num_capture_channels];
+        for frame in 0..n_frames {
+            let dominant_nearend = frame > n_frames / 2;
+            reference_residual_echo_estimator_test.run_one_frame(dominant_nearend);
+            use_nearend_len_residual_echo_estimator_test.run_one_frame(dominant_nearend);
+            let reference_r2 = reference_residual_echo_estimator_test.r2();
+            let r2 = use_nearend_len_residual_echo_estimator_test.r2();
+            assert_eq!(reference_r2.len(), r2.len());
+            for ch in 0..reference_r2.len() {
+                let energy_reference_r2: f32 = reference_r2[ch].iter().sum();
+                let energy_r2: f32 = r2[ch].iter().sum();
+                if dominant_nearend {
+                    assert!(
+                        energy_reference_r2 >= energy_r2,
+                        "frame {frame}: {energy_reference_r2} < {energy_r2}"
+                    );
+                } else {
+                    assert!(
+                        (energy_reference_r2 - energy_r2).abs() <= EPSILON,
+                        "frame {frame}: {energy_reference_r2} vs {energy_r2}"
+                    );
+                }
+                acum_energy_reference_r2[ch] += energy_reference_r2;
+                acum_energy_r2[ch] += energy_r2;
+            }
+            if frame == n_frames / 2 || frame == n_frames - 1 {
+                for ch in 0..acum_energy_reference_r2.len() {
+                    if dominant_nearend {
+                        assert!(
+                            acum_energy_reference_r2[ch] > acum_energy_r2[ch],
+                            "frame {frame}: {} <= {}",
+                            acum_energy_reference_r2[ch],
+                            acum_energy_r2[ch]
+                        );
+                    } else {
+                        assert!(
+                            (acum_energy_reference_r2[ch] - acum_energy_r2[ch]).abs() <= EPSILON,
+                            "frame {frame}: {} vs {}",
+                            acum_energy_reference_r2[ch],
+                            acum_energy_r2[ch]
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

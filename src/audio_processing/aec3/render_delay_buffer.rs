@@ -466,20 +466,18 @@ mod tests {
     #[test]
     fn buffer_overflow_detection() {
         let config = EchoCanceller3Config::default();
-        for num_channels in [1usize, 2, 4] {
+        for num_channels in [1usize, 2, 8] {
             for rate in [16_000i32, 32_000, 48_000] {
                 let num_bands = num_bands_for_rate(rate);
                 let mut buffer = RenderDelayBuffer::new(config.clone(), rate, num_channels);
                 let block = make_block(num_bands, num_channels);
                 let mut overrun = false;
                 for _ in 0..10 {
-                    buffer.insert(&block);
+                    assert_eq!(BufferingEvent::None, buffer.insert(&block));
                 }
                 for _ in 0..1000 {
-                    if matches!(buffer.insert(&block), BufferingEvent::RenderOverrun) {
-                        overrun = true;
-                        break;
-                    }
+                    let event = buffer.insert(&block);
+                    overrun = overrun || event == BufferingEvent::RenderOverrun;
                 }
                 assert!(
                     overrun,
@@ -493,8 +491,8 @@ mod tests {
     fn available_block_after_insert() {
         let config = EchoCanceller3Config::default();
         let mut buffer = RenderDelayBuffer::new(config, 48_000, 1);
-        let block = make_block(3, 1);
-        buffer.insert(&block);
+        let block = Block::with_value(3, 1, 1.0);
+        assert_eq!(BufferingEvent::None, buffer.insert(&block));
         let event = buffer.prepare_capture_processing();
         assert!(!matches!(event, BufferingEvent::RenderUnderrun));
     }
@@ -503,6 +501,7 @@ mod tests {
     fn align_from_delay_updates_delay() {
         let config = EchoCanceller3Config::default();
         let mut buffer = RenderDelayBuffer::new(config, 16_000, 1);
+        assert_ne!(0, buffer.delay());
         buffer.reset();
         for delay in 0..20 {
             assert!(buffer.align_from_delay(delay));
@@ -591,5 +590,50 @@ mod tests {
         let mut buffer = RenderDelayBuffer::new(config, 48_000, 1);
         let block = make_block(1, 1);
         buffer.insert(&block);
+    }
+
+    /// Whether `f` panics; stands in for one `EXPECT_DEATH` of a looped
+    /// upstream death test.
+    fn panics(f: impl FnOnce()) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+    }
+
+    // Port of RenderDelayBufferDeathTest.WrongNumberOfBands.
+    #[test]
+    fn wrong_number_of_bands() {
+        for rate in [16_000i32, 32_000, 48_000] {
+            for num_channels in [1usize, 2, 8] {
+                let mut delay_buffer =
+                    RenderDelayBuffer::new(EchoCanceller3Config::default(), rate, num_channels);
+                let block_to_insert = make_block(
+                    num_bands_for_rate(if rate < 48_000 { rate + 16_000 } else { 16_000 }),
+                    num_channels,
+                );
+                assert!(
+                    panics(|| {
+                        delay_buffer.insert(&block_to_insert);
+                    }),
+                    "Sample rate: {rate}, channels: {num_channels}"
+                );
+            }
+        }
+    }
+
+    // Port of RenderDelayBufferDeathTest.WrongNumberOfChannels.
+    #[test]
+    fn wrong_number_of_channels() {
+        for rate in [16_000i32, 32_000, 48_000] {
+            for num_channels in [1usize, 2, 8] {
+                let mut delay_buffer =
+                    RenderDelayBuffer::new(EchoCanceller3Config::default(), rate, num_channels);
+                let block_to_insert = make_block(num_bands_for_rate(rate), num_channels + 1);
+                assert!(
+                    panics(|| {
+                        delay_buffer.insert(&block_to_insert);
+                    }),
+                    "Sample rate: {rate}, channels: {num_channels}"
+                );
+            }
+        }
     }
 }

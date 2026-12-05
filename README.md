@@ -56,11 +56,13 @@ The crate is organized around three top-level modules:
   - queueing, scheduling, and backpressure
   - packet sequence numbers and alignment rules
 - `aec3::nodes`
-  - `audio`: `AudioFormat`, `AudioChunk`, pooled audio storage
-  - `aec3`: echo cancellation node
+  - `audio`: `AudioFormat`, `AudioChunk`, pooled audio storage, and the
+    band-split `SplitFormat`/`SplitAudio`
+  - `split` / `merge`: split full-band audio into frequency bands and merge it back
+  - `aec3`: echo cancellation node (band-split capture, full-band render)
   - `agc2`: gain control node
-  - `ns`: noise suppression node
-  - `hpf`: high-pass filter node
+  - `ns`: noise suppression node (band-split)
+  - `hpf`: high-pass filter node (full band)
   - `post_filter`: fullband post-processing filter node (48 kHz; pass-through below)
   - `resample`: explicit sample-rate / channel adaptation
   - `tap`: packet fan-out without forcing eager copies
@@ -69,7 +71,11 @@ The crate is organized around three top-level modules:
 - `aec3::audio_processing`
   - low-level processing modules ported from WebRTC (e.g. `aec3::audio_processing::aec3::echo_canceller3`, `aec3::audio_processing::gain_controller2`, `aec3::audio_processing::ns::noise_suppressor`)
 
-All built-in DSP nodes operate on 10 ms audio frames carried as `AudioChunk`.
+All built-in nodes operate on 10 ms frames. Full-band nodes (HPF, AGC2, post
+filter, resample, tap) take `AudioChunk`. AEC3 capture and noise suppression
+take `SplitAudio`, a frame already split into 16 kHz bands, so a chain of them
+splits and merges each frame once, as the reference does: put a `split` node
+before them and a `merge` node after.
 
 Common voice pipeline
 ---------------------
@@ -107,11 +113,13 @@ use ::aec3::graph::{GraphBuilder, Packet, PacketMeta, QueueConfig, Runtime};
 use ::aec3::nodes::{
     aec3 as aec3_node,
     agc2,
-    audio::{AudioChunk, AudioFormat},
-    ns,
+    audio::{AudioChunk, AudioFormat, SplitFormat},
+    merge, ns, split,
 };
 
 let format = AudioFormat::ten_ms(48_000, 1);
+// The rate AEC3 and NS run at: here 48 kHz, as three 16 kHz bands.
+let bands = SplitFormat::for_streams(format, Some(format));
 
 let mut graph = GraphBuilder::new();
 let mic = graph.source::<AudioChunk>("mic");
@@ -119,23 +127,28 @@ let render = graph.source::<AudioChunk>("render");
 let output = graph.sink::<AudioChunk>("output", QueueConfig::audio_default());
 
 let agc_pre = agc2::builder(format).add_to(&mut graph)?;
-let echo = aec3_node::builder(format, format)
+let splitter = split::builder(format, bands).add_to(&mut graph)?;
+let echo = aec3_node::builder(format, bands)
     .export_linear_output(true)
     .export_metrics(true)
     .add_to(&mut graph)?;
-let suppressor = ns::builder(format)
-    .with_analysis_input(true)
+// Estimate noise from the AEC3 linear output (16 kHz, one band).
+let suppressor = ns::builder(bands)
+    .with_analysis_input(SplitFormat::new(16_000, 1))
     .add_to(&mut graph)?;
+let merger = merge::builder(bands, format).add_to(&mut graph)?;
 
 graph.connect(mic, agc_pre.audio_in)?;
-graph.connect(agc_pre.audio_out, echo.capture_in)?;
+graph.connect(agc_pre.audio_out, splitter.audio_in)?;
+graph.connect(splitter.audio_out, echo.capture_in)?;
 graph.connect(render, echo.render_in)?;
 graph.connect(echo.capture_out, suppressor.audio_in)?;
 graph.connect(
     echo.linear_out.unwrap(),
     suppressor.analysis_in.unwrap(),
 )?;
-graph.connect(suppressor.audio_out, output)?;
+graph.connect(suppressor.audio_out, merger.audio_in)?;
+graph.connect(merger.audio_out, output)?;
 
 let spec = graph.build()?;
 let mut runtime = Runtime::new(spec)?;

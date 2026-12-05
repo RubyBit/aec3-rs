@@ -120,4 +120,21 @@ mod tests {
         }
         assert!(metrics.metrics_reported());
     }
+
+    // Verify the general functionality of BlockProcessorMetrics.
+    #[test]
+    fn normal_usage() {
+        let mut metrics = BlockProcessorMetrics::new();
+
+        for _ in 0..3 {
+            for _ in 0..METRICS_REPORTING_INTERVAL_BLOCKS - 1 {
+                metrics.update_render(false);
+                metrics.update_render(false);
+                metrics.update_capture(false);
+                assert!(!metrics.metrics_reported());
+            }
+            metrics.update_capture(false);
+            assert!(metrics.metrics_reported());
+        }
+    }
 }

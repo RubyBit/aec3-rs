@@ -211,4 +211,233 @@ mod tests {
     fn zero_channels_not_allowed() {
         BlockFramer::new(1, 0);
     }
+
+    fn panics(f: impl FnOnce()) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+    }
+
+    // Verifies that the BlockFramer panics if the InsertBlockAndExtractSubFrame
+    // method is called for inputs with the wrong number of bands or band lengths.
+    fn wrongly_sized_insert_and_extract_parameters_panics(
+        sample_rate_hz: i32,
+        correct_num_channels: usize,
+        num_block_bands: usize,
+        num_block_channels: usize,
+        num_sub_frame_bands: usize,
+        num_sub_frame_channels: usize,
+        sub_frame_length: usize,
+    ) -> bool {
+        let correct_num_bands = num_bands_for_rate(sample_rate_hz);
+
+        let block = Block::new(num_block_bands, num_block_channels);
+        let mut sub_frame = make_tensor(
+            num_sub_frame_bands,
+            num_sub_frame_channels,
+            sub_frame_length,
+        );
+        let mut framer = BlockFramer::new(correct_num_bands, correct_num_channels);
+        panics(|| framer.insert_block_and_extract_sub_frame(&block, &mut sub_frame))
+    }
+
+    // Verifies that the BlockFramer panics if the InsertBlock method is called for
+    // inputs with the wrong number of bands or band lengths.
+    fn wrongly_sized_insert_parameter_panics(
+        sample_rate_hz: i32,
+        correct_num_channels: usize,
+        num_block_bands: usize,
+        num_block_channels: usize,
+    ) -> bool {
+        let correct_num_bands = num_bands_for_rate(sample_rate_hz);
+
+        let correct_block = Block::new(correct_num_bands, correct_num_channels);
+        let wrong_block = Block::new(num_block_bands, num_block_channels);
+        let mut sub_frame = make_tensor(correct_num_bands, correct_num_channels, SUB_FRAME_LENGTH);
+        let mut framer = BlockFramer::new(correct_num_bands, correct_num_channels);
+        for _ in 0..4 {
+            framer.insert_block_and_extract_sub_frame(&correct_block, &mut sub_frame);
+        }
+
+        panics(|| framer.insert_block(&wrong_block))
+    }
+
+    // Verifies that the BlockFramer panics if the InsertBlock method is called
+    // after a wrong number of previous InsertBlockAndExtractSubFrame method calls
+    // have been made.
+    fn wrongly_insert_order_panics(
+        sample_rate_hz: i32,
+        num_channels: usize,
+        num_preceeding_api_calls: usize,
+    ) -> bool {
+        let correct_num_bands = num_bands_for_rate(sample_rate_hz);
+
+        let block = Block::new(correct_num_bands, num_channels);
+        let mut sub_frame = make_tensor(correct_num_bands, num_channels, SUB_FRAME_LENGTH);
+        let mut framer = BlockFramer::new(correct_num_bands, num_channels);
+        for _ in 0..num_preceeding_api_calls {
+            framer.insert_block_and_extract_sub_frame(&block, &mut sub_frame);
+        }
+
+        panics(|| framer.insert_block(&block))
+    }
+
+    #[test]
+    fn wrong_number_of_bands_in_block_for_insert_block_and_extract_sub_frame() {
+        for rate in SAMPLE_RATES {
+            for correct_num_channels in [1, 2, 8] {
+                let correct_num_bands = num_bands_for_rate(rate);
+                let wrong_num_bands = (correct_num_bands % 3) + 1;
+                assert!(
+                    wrongly_sized_insert_and_extract_parameters_panics(
+                        rate,
+                        correct_num_channels,
+                        wrong_num_bands,
+                        correct_num_channels,
+                        correct_num_bands,
+                        correct_num_channels,
+                        SUB_FRAME_LENGTH,
+                    ),
+                    "Sample rate: {rate}, number of channels: {correct_num_channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_number_of_channels_in_block_for_insert_block_and_extract_sub_frame() {
+        for rate in SAMPLE_RATES {
+            for correct_num_channels in [1, 2, 8] {
+                let correct_num_bands = num_bands_for_rate(rate);
+                let wrong_num_channels = correct_num_channels + 1;
+                assert!(
+                    wrongly_sized_insert_and_extract_parameters_panics(
+                        rate,
+                        correct_num_channels,
+                        correct_num_bands,
+                        wrong_num_channels,
+                        correct_num_bands,
+                        correct_num_channels,
+                        SUB_FRAME_LENGTH,
+                    ),
+                    "Sample rate: {rate}, number of channels: {correct_num_channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_number_of_bands_in_sub_frame_for_insert_block_and_extract_sub_frame() {
+        for rate in SAMPLE_RATES {
+            for correct_num_channels in [1, 2, 8] {
+                let correct_num_bands = num_bands_for_rate(rate);
+                let wrong_num_bands = (correct_num_bands % 3) + 1;
+                assert!(
+                    wrongly_sized_insert_and_extract_parameters_panics(
+                        rate,
+                        correct_num_channels,
+                        correct_num_bands,
+                        correct_num_channels,
+                        wrong_num_bands,
+                        correct_num_channels,
+                        SUB_FRAME_LENGTH,
+                    ),
+                    "Sample rate: {rate}, number of channels: {correct_num_channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_number_of_channels_in_sub_frame_for_insert_block_and_extract_sub_frame() {
+        for rate in SAMPLE_RATES {
+            for correct_num_channels in [1, 2, 8] {
+                let correct_num_bands = num_bands_for_rate(rate);
+                let wrong_num_channels = correct_num_channels + 1;
+                assert!(
+                    wrongly_sized_insert_and_extract_parameters_panics(
+                        rate,
+                        correct_num_channels,
+                        correct_num_bands,
+                        correct_num_channels,
+                        correct_num_bands,
+                        wrong_num_channels,
+                        SUB_FRAME_LENGTH,
+                    ),
+                    "Sample rate: {rate}, number of channels: {correct_num_channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_number_of_samples_in_sub_frame_for_insert_block_and_extract_sub_frame() {
+        let correct_num_channels = 1;
+        for rate in SAMPLE_RATES {
+            let correct_num_bands = num_bands_for_rate(rate);
+            assert!(
+                wrongly_sized_insert_and_extract_parameters_panics(
+                    rate,
+                    correct_num_channels,
+                    correct_num_bands,
+                    correct_num_channels,
+                    correct_num_bands,
+                    correct_num_channels,
+                    SUB_FRAME_LENGTH - 1,
+                ),
+                "Sample rate: {rate}, number of channels: {correct_num_channels}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_number_of_bands_in_block_for_insert_block() {
+        for rate in SAMPLE_RATES {
+            for correct_num_channels in [1, 2, 8] {
+                let correct_num_bands = num_bands_for_rate(rate);
+                let wrong_num_bands = (correct_num_bands % 3) + 1;
+                assert!(
+                    wrongly_sized_insert_parameter_panics(
+                        rate,
+                        correct_num_channels,
+                        wrong_num_bands,
+                        correct_num_channels,
+                    ),
+                    "Sample rate: {rate}, number of channels: {correct_num_channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_number_of_channels_in_block_for_insert_block() {
+        for rate in SAMPLE_RATES {
+            for correct_num_channels in [1, 2, 8] {
+                let correct_num_bands = num_bands_for_rate(rate);
+                let wrong_num_channels = correct_num_channels + 1;
+                assert!(
+                    wrongly_sized_insert_parameter_panics(
+                        rate,
+                        correct_num_channels,
+                        correct_num_bands,
+                        wrong_num_channels,
+                    ),
+                    "Sample rate: {rate}, number of channels: {correct_num_channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_number_of_preceeding_api_calls_for_insert_block() {
+        for num_channels in [1, 2, 8] {
+            for rate in SAMPLE_RATES {
+                for num_calls in 0..4 {
+                    assert!(
+                        wrongly_insert_order_panics(rate, num_channels, num_calls),
+                        "Sample rate: {rate}, Num channels: {num_channels}, \
+                         Num preceeding InsertBlockAndExtractSubFrame calls: {num_calls}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -42,4 +42,32 @@ mod tests {
         let variability = EchoPathVariability::new(false, DelayAdjustment::BufferFlush, false);
         assert!(variability.audio_path_changed());
     }
+
+    #[test]
+    fn correct_behavior() {
+        // Test correct passing and reporting of the gain change information.
+        let mut v = EchoPathVariability::new(true, DelayAdjustment::NewDetectedDelay, false);
+        assert!(v.gain_change);
+        assert_eq!(v.delay_change, DelayAdjustment::NewDetectedDelay);
+        assert!(v.audio_path_changed());
+        assert!(!v.clock_drift);
+
+        v = EchoPathVariability::new(true, DelayAdjustment::None, false);
+        assert!(v.gain_change);
+        assert_eq!(v.delay_change, DelayAdjustment::None);
+        assert!(v.audio_path_changed());
+        assert!(!v.clock_drift);
+
+        v = EchoPathVariability::new(false, DelayAdjustment::NewDetectedDelay, false);
+        assert!(!v.gain_change);
+        assert_eq!(v.delay_change, DelayAdjustment::NewDetectedDelay);
+        assert!(v.audio_path_changed());
+        assert!(!v.clock_drift);
+
+        v = EchoPathVariability::new(false, DelayAdjustment::None, false);
+        assert!(!v.gain_change);
+        assert_eq!(v.delay_change, DelayAdjustment::None);
+        assert!(!v.audio_path_changed());
+        assert!(!v.clock_drift);
+    }
 }

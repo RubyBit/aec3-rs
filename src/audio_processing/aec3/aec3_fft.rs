@@ -433,4 +433,36 @@ mod tests {
             x_ref.fill(0.0);
         }
     }
+
+    // Verifies that the check for input length in ZeroPaddedFft works.
+    #[test]
+    #[should_panic]
+    fn zero_padded_fft_wrong_input_length() {
+        let fft = Aec3Fft::default();
+        let mut fft_data = FftData::default();
+        let x = [0.0f32; FFT_LENGTH_BY_2 - 1];
+        fft.zero_padded_fft(&x, Window::Rectangular, &mut fft_data);
+    }
+
+    // Verifies that the check for input length in PaddedFft works.
+    #[test]
+    #[should_panic]
+    fn padded_fft_wrong_input_length() {
+        let fft = Aec3Fft::default();
+        let mut fft_data = FftData::default();
+        let x = [0.0f32; FFT_LENGTH_BY_2 - 1];
+        let x_old = [0.0f32; FFT_LENGTH_BY_2];
+        fft.padded_fft(&x, &x_old, &mut fft_data);
+    }
+
+    // Verifies that the check for length in the old value in PaddedFft works.
+    #[test]
+    #[should_panic]
+    fn padded_fft_wrong_old_values_length() {
+        let fft = Aec3Fft::default();
+        let mut fft_data = FftData::default();
+        let x = [0.0f32; FFT_LENGTH_BY_2];
+        let x_old = [0.0f32; FFT_LENGTH_BY_2 - 1];
+        fft.padded_fft(&x, &x_old, &mut fft_data);
+    }
 }

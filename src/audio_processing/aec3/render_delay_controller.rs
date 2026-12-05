@@ -450,4 +450,18 @@ mod tests {
             }
         }
     }
+
+    // Port of RenderDelayControllerDeathTest.DISABLED_WrongSampleRate.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    fn wrong_sample_rate() {
+        for rate in [-1, 0, 8001, 16001] {
+            let config = EchoCanceller3Config::default();
+            let _render_delay_buffer = RenderDelayBuffer::new(config, rate, 1);
+            let result = std::panic::catch_unwind(|| {
+                RenderDelayController::new(&EchoCanceller3Config::default(), rate, 1)
+            });
+            assert!(result.is_err(), "Sample rate: {rate}");
+        }
+    }
 }

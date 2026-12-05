@@ -1237,9 +1237,14 @@ mod tests {
         MATCHED_FILTER_ALIGNMENT_SHIFT_SIZE_SUB_BLOCKS, MATCHED_FILTER_WINDOW_SIZE_SUB_BLOCKS,
         detect_optimization,
     };
+    use crate::audio_processing::aec3::aec3_common::num_bands_for_rate;
     use crate::audio_processing::aec3::block::Block;
+    use crate::audio_processing::aec3::decimator::Decimator;
     use crate::audio_processing::aec3::downsampled_render_buffer::DownsampledRenderBuffer;
-    use crate::test_support::echo_canceller_test_tools::randomize_sample_vector_with_amplitude;
+    use crate::audio_processing::aec3::render_delay_buffer::RenderDelayBuffer;
+    use crate::test_support::echo_canceller_test_tools::{
+        DelayBuffer, randomize_sample_vector, randomize_sample_vector_with_amplitude,
+    };
     use crate::test_support::random::Random;
 
     const BUFFER_BLOCKS: usize = 128;
@@ -1912,6 +1917,558 @@ mod tests {
             }
 
             assert!(filter.best_lag_estimate().is_none());
+        }
+    }
+
+    // Constants of the upstream `matched_filter_unittest.cc`.
+    const UPSTREAM_DOWN_SAMPLING_FACTORS: [usize; 2] = [4, 8];
+    const UPSTREAM_WINDOW_SIZE_SUB_BLOCKS: usize = 32;
+    const UPSTREAM_ALIGNMENT_SHIFT_SUB_BLOCKS: usize = UPSTREAM_WINDOW_SIZE_SUB_BLOCKS * 3 / 4;
+
+    /// The upstream SIMD tests compare `MatchedFilterCore_<simd>` with
+    /// `MatchedFilterCore`, both taking a `compute_accumulated_error` flag.
+    /// Here those are separate functions; this picks the pair for the flag.
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn run_core(
+        optimization: Aec3Optimization,
+        compute_accumulated_error: bool,
+        x_start_index: usize,
+        x2_sum_threshold: f32,
+        smoothing: f32,
+        x: &[f32],
+        y: &[f32],
+        h: &mut [f32],
+        accumulated_error: &mut [f32],
+        scratch: &mut [f32],
+    ) -> MatchedFilterCoreResult {
+        let (t, a, x0) = (x2_sum_threshold, smoothing, x_start_index);
+        if compute_accumulated_error {
+            match optimization {
+                Aec3Optimization::None => {
+                    matched_filter_core_with_accumulated_error(x0, t, a, x, y, h, accumulated_error)
+                }
+                Aec3Optimization::Sse2 => matched_filter_core_accumulated_error_sse2(
+                    x0,
+                    t,
+                    a,
+                    x,
+                    y,
+                    h,
+                    accumulated_error,
+                    scratch,
+                ),
+                Aec3Optimization::Avx2 => matched_filter_core_accumulated_error_avx2(
+                    x0,
+                    t,
+                    a,
+                    x,
+                    y,
+                    h,
+                    accumulated_error,
+                    scratch,
+                ),
+                Aec3Optimization::Neon => matched_filter_core_accumulated_error_neon(
+                    x0,
+                    t,
+                    a,
+                    x,
+                    y,
+                    h,
+                    accumulated_error,
+                    scratch,
+                ),
+            }
+        } else {
+            match optimization {
+                Aec3Optimization::None => matched_filter_core(x0, t, a, x, y, h),
+                Aec3Optimization::Sse2 => matched_filter_core_sse2(x0, t, a, x, y, h),
+                Aec3Optimization::Avx2 => matched_filter_core_avx2(x0, t, a, x, y, h),
+                Aec3Optimization::Neon => matched_filter_core_neon(x0, t, a, x, y, h),
+            }
+        }
+    }
+
+    /// Body shared by the upstream `TestNeonOptimizations`,
+    /// `TestSse2Optimizations` and `TestAvx2Optimizations`.
+    ///
+    /// `accumulated_error_len`, `accumulated_error_step` and
+    /// `accumulated_error_tolerance` are the per-variant differences upstream
+    /// has: NEON uses a 512-long error vector checked only when computed, with
+    /// a 0.02 relative tolerance; SSE2 and AVX2 a 128-long one checked always
+    /// (every element for SSE2, every fourth for AVX2) at 1e-5.
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    fn check_optimized_core(
+        optimization: Aec3Optimization,
+        accumulated_error_len: usize,
+        accumulated_error_step: usize,
+        accumulated_error_tolerance: f32,
+        check_accumulated_error_only_when_computed: bool,
+    ) {
+        const SMOOTHING: f32 = 0.7;
+        for compute_accumulated_error in [true, false] {
+            let mut random_generator = Random::new(42);
+            for down_sampling_factor in UPSTREAM_DOWN_SAMPLING_FACTORS {
+                let sub_block_size = BLOCK_SIZE / down_sampling_factor;
+
+                let mut x = vec![0.0f32; 2000];
+                randomize_sample_vector(&mut random_generator, &mut x);
+                let mut y = vec![0.0f32; sub_block_size];
+                let mut h_optimized = vec![0.0f32; 512];
+                let mut h = vec![0.0f32; 512];
+                let mut accumulated_error = vec![0.0f32; accumulated_error_len];
+                let mut accumulated_error_optimized = vec![0.0f32; accumulated_error_len];
+                let mut scratch_memory = vec![0.0f32; 512];
+                let x2_sum_threshold = h.len() as f32 * 150.0 * 150.0;
+
+                let mut x_index = 0usize;
+                for k in 0..1000 {
+                    randomize_sample_vector(&mut random_generator, &mut y);
+
+                    let optimized = run_core(
+                        optimization,
+                        compute_accumulated_error,
+                        x_index,
+                        x2_sum_threshold,
+                        SMOOTHING,
+                        &x,
+                        &y,
+                        &mut h_optimized,
+                        &mut accumulated_error_optimized,
+                        &mut scratch_memory,
+                    );
+                    let reference = run_core(
+                        Aec3Optimization::None,
+                        compute_accumulated_error,
+                        x_index,
+                        x2_sum_threshold,
+                        SMOOTHING,
+                        &x,
+                        &y,
+                        &mut h,
+                        &mut accumulated_error,
+                        &mut [],
+                    );
+
+                    let context = format!(
+                        "{optimization:?}, accumulated error {compute_accumulated_error}, \
+                         dsf {down_sampling_factor}, k {k}"
+                    );
+                    assert_eq!(
+                        reference.filters_updated, optimized.filters_updated,
+                        "{context}"
+                    );
+                    assert!(
+                        (reference.error_sum - optimized.error_sum).abs()
+                            <= reference.error_sum / 100000.0,
+                        "{context}: error sum {} vs {}",
+                        reference.error_sum,
+                        optimized.error_sum
+                    );
+                    for j in 0..h.len() {
+                        assert!(
+                            (h[j] - h_optimized[j]).abs() <= 0.00001,
+                            "{context}: h[{j}] {} vs {}",
+                            h[j],
+                            h_optimized[j]
+                        );
+                    }
+
+                    if compute_accumulated_error || !check_accumulated_error_only_when_computed {
+                        for j in (0..accumulated_error.len()).step_by(accumulated_error_step) {
+                            let difference =
+                                (accumulated_error[j] - accumulated_error_optimized[j]).abs();
+                            let relative_difference = if accumulated_error[j] > 0.0 {
+                                difference / accumulated_error[j]
+                            } else {
+                                difference
+                            };
+                            assert!(
+                                relative_difference.abs() <= accumulated_error_tolerance,
+                                "{context}: accumulated_error[{j}] {} vs {}",
+                                accumulated_error[j],
+                                accumulated_error_optimized[j]
+                            );
+                        }
+                    }
+
+                    x_index = (x_index + sub_block_size) % x.len();
+                }
+            }
+        }
+    }
+
+    // Port of MatchedFilterTest.TestNeonOptimizations.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_optimizations() {
+        check_optimized_core(Aec3Optimization::Neon, 512, 1, 0.02, true);
+    }
+
+    // Port of MatchedFilterTest.TestSse2Optimizations.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn sse2_optimizations() {
+        if detect_sse2() {
+            check_optimized_core(Aec3Optimization::Sse2, 512 / 4, 1, 0.00001, false);
+        }
+    }
+
+    // Port of MatchedFilterTest.TestAvx2Optimizations.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_optimizations() {
+        if detect_avx2() {
+            check_optimized_core(Aec3Optimization::Avx2, 512 / 4, 4, 0.00001, false);
+        }
+    }
+
+    // Port of MatchedFilter.MaxSquarePeakIndex. Upstream's
+    // `MaxSquarePeakIndex` is `MatchedFilter::detect_peak` here.
+    #[test]
+    fn max_square_peak_index() {
+        let mut random_generator = Random::new(42);
+        const MAX_LENGTH: usize = 128;
+        const NUM_ITERATIONS_PER_LENGTH: usize = 256;
+        for length in 1..MAX_LENGTH {
+            let mut y = vec![0.0f32; length];
+            for _ in 0..NUM_ITERATIONS_PER_LENGTH {
+                randomize_sample_vector(&mut random_generator, &mut y);
+
+                let lag_from_function = MatchedFilter::detect_peak(&y);
+                // `std::max_element` returns the first of equal maxima.
+                let mut lag_from_std = 0;
+                for (k, &y_k) in y.iter().enumerate() {
+                    if y[lag_from_std] * y[lag_from_std] < y_k * y_k {
+                        lag_from_std = k;
+                    }
+                }
+                assert_eq!(lag_from_function, lag_from_std, "length {length}");
+            }
+        }
+    }
+
+    fn upstream_matched_filter(
+        sub_block_size: usize,
+        config: &EchoCanceller3Config,
+        detect_pre_echo: bool,
+    ) -> MatchedFilter {
+        MatchedFilter::new(
+            ApmDataDumper::new_unique(),
+            detect_optimization(),
+            sub_block_size,
+            UPSTREAM_WINDOW_SIZE_SUB_BLOCKS,
+            REFERENCE_NUM_MATCHED_FILTERS,
+            UPSTREAM_ALIGNMENT_SHIFT_SUB_BLOCKS,
+            150.0,
+            config.delay.delay_estimate_smoothing,
+            config.delay.delay_estimate_smoothing_delay_found,
+            config.delay.delay_candidate_detection_threshold,
+            detect_pre_echo,
+        )
+    }
+
+    // Port of MatchedFilterTest.LagEstimation.
+    #[test]
+    fn lag_estimation() {
+        const NUM_CHANNELS: usize = 1;
+        const SAMPLE_RATE_HZ: i32 = 48000;
+        let num_bands = num_bands_for_rate(SAMPLE_RATE_HZ);
+        for detect_pre_echo in [true, false] {
+            let mut random_generator = Random::new(42);
+            for down_sampling_factor in UPSTREAM_DOWN_SAMPLING_FACTORS {
+                let sub_block_size = BLOCK_SIZE / down_sampling_factor;
+
+                let mut render = Block::new(num_bands, NUM_CHANNELS);
+                let mut capture = vec![vec![0.0f32; BLOCK_SIZE]; 1];
+                for delay_samples in [5usize, 64, 150, 200, 800, 1000] {
+                    let mut config = EchoCanceller3Config::default();
+                    config.delay.down_sampling_factor = down_sampling_factor;
+                    config.delay.num_filters = REFERENCE_NUM_MATCHED_FILTERS;
+                    let mut capture_decimator = Decimator::new(down_sampling_factor);
+                    let mut signal_delay_buffer =
+                        DelayBuffer::new(down_sampling_factor * delay_samples);
+                    let mut filter =
+                        upstream_matched_filter(sub_block_size, &config, detect_pre_echo);
+
+                    let mut render_delay_buffer =
+                        RenderDelayBuffer::new(config.clone(), SAMPLE_RATE_HZ, NUM_CHANNELS);
+
+                    // Analyze the correlation between render and capture.
+                    for k in 0..(600 + delay_samples / sub_block_size) {
+                        for band in 0..num_bands {
+                            for channel in 0..NUM_CHANNELS {
+                                randomize_sample_vector(
+                                    &mut random_generator,
+                                    render.view_mut(band, channel),
+                                );
+                            }
+                        }
+                        signal_delay_buffer.delay(render.view(0, 0), &mut capture[0]);
+                        render_delay_buffer.insert(&render);
+
+                        if k == 0 {
+                            render_delay_buffer.reset();
+                        }
+
+                        render_delay_buffer.prepare_capture_processing();
+                        let mut downsampled_capture_data = [0.0f32; BLOCK_SIZE];
+                        let downsampled_capture = &mut downsampled_capture_data[..sub_block_size];
+                        capture_decimator.decimate(&capture[0], downsampled_capture);
+                        filter.update(
+                            render_delay_buffer.downsampled_render_buffer(),
+                            downsampled_capture,
+                            /*use_slow_smoothing=*/ false,
+                        );
+                    }
+
+                    // Obtain the lag estimates.
+                    let lag_estimate = filter.best_lag_estimate();
+                    let context = format!(
+                        "Delay: {delay_samples}, Down sampling factor: {down_sampling_factor}, \
+                         detect pre-echo: {detect_pre_echo}"
+                    );
+                    assert!(lag_estimate.is_some(), "{context}");
+
+                    // Verify that the expected most accurate lag estimate is correct.
+                    if let Some(lag_estimate) = lag_estimate {
+                        assert_eq!(delay_samples, lag_estimate.lag, "{context}");
+                        assert_eq!(delay_samples, lag_estimate.pre_echo_lag, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Port of MatchedFilterTest.PreEchoEstimation.
+    #[test]
+    fn pre_echo_estimation() {
+        const NUM_CHANNELS: usize = 1;
+        const SAMPLE_RATE_HZ: i32 = 48000;
+        let num_bands = num_bands_for_rate(SAMPLE_RATE_HZ);
+        for detect_pre_echo in [true, false] {
+            let mut random_generator = Random::new(42);
+            for down_sampling_factor in UPSTREAM_DOWN_SAMPLING_FACTORS {
+                let sub_block_size = BLOCK_SIZE / down_sampling_factor;
+
+                let mut render = Block::new(num_bands, NUM_CHANNELS);
+                let mut capture = vec![vec![0.0f32; BLOCK_SIZE]; 1];
+                let mut capture_with_pre_echo = vec![0.0f32; BLOCK_SIZE];
+                let pre_echo_delay_samples = (20e-3 * 16000.0) as usize / down_sampling_factor;
+                let echo_delay_samples = (50e-3 * 16000.0) as usize / down_sampling_factor;
+                let mut config = EchoCanceller3Config::default();
+                config.delay.down_sampling_factor = down_sampling_factor;
+                config.delay.num_filters = REFERENCE_NUM_MATCHED_FILTERS;
+                let mut capture_decimator = Decimator::new(down_sampling_factor);
+                let mut signal_echo_delay_buffer =
+                    DelayBuffer::new(down_sampling_factor * echo_delay_samples);
+                let mut signal_pre_echo_delay_buffer =
+                    DelayBuffer::new(down_sampling_factor * pre_echo_delay_samples);
+                let mut filter = upstream_matched_filter(sub_block_size, &config, detect_pre_echo);
+                let mut render_delay_buffer =
+                    RenderDelayBuffer::new(config.clone(), SAMPLE_RATE_HZ, NUM_CHANNELS);
+                // Analyze the correlation between render and capture.
+                for k in 0..(600 + echo_delay_samples / sub_block_size) {
+                    for band in 0..num_bands {
+                        for channel in 0..NUM_CHANNELS {
+                            randomize_sample_vector(
+                                &mut random_generator,
+                                render.view_mut(band, channel),
+                            );
+                        }
+                    }
+                    signal_echo_delay_buffer.delay(render.view(0, 0), &mut capture[0]);
+                    signal_pre_echo_delay_buffer
+                        .delay(render.view(0, 0), &mut capture_with_pre_echo);
+                    for l in 0..capture[0].len() {
+                        const GAIN_PRE_ECHO: f32 = 0.8;
+                        capture[0][l] += GAIN_PRE_ECHO * capture_with_pre_echo[l];
+                    }
+                    render_delay_buffer.insert(&render);
+                    if k == 0 {
+                        render_delay_buffer.reset();
+                    }
+                    render_delay_buffer.prepare_capture_processing();
+                    let mut downsampled_capture_data = [0.0f32; BLOCK_SIZE];
+                    let downsampled_capture = &mut downsampled_capture_data[..sub_block_size];
+                    capture_decimator.decimate(&capture[0], downsampled_capture);
+                    filter.update(
+                        render_delay_buffer.downsampled_render_buffer(),
+                        downsampled_capture,
+                        /*use_slow_smoothing=*/ false,
+                    );
+                }
+                // Obtain the lag estimates.
+                let lag_estimate = filter.best_lag_estimate();
+                let context = format!(
+                    "Down sampling factor: {down_sampling_factor}, \
+                     detect pre-echo: {detect_pre_echo}"
+                );
+                assert!(lag_estimate.is_some(), "{context}");
+                // Verify that the expected most accurate lag estimate is correct.
+                if let Some(lag_estimate) = lag_estimate {
+                    assert_eq!(echo_delay_samples, lag_estimate.lag, "{context}");
+                    if detect_pre_echo {
+                        // The pre echo delay is estimated in a subsampled domain
+                        // and a larger error is allowed.
+                        assert!(
+                            pre_echo_delay_samples.abs_diff(lag_estimate.pre_echo_lag) <= 4,
+                            "{context}: pre-echo lag {} vs {pre_echo_delay_samples}",
+                            lag_estimate.pre_echo_lag
+                        );
+                    } else {
+                        // The pre echo delay falls back to the highest matched
+                        // filter peak when its detection is disabled.
+                        assert_eq!(echo_delay_samples, lag_estimate.pre_echo_lag, "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Port of MatchedFilterTest.LagNotReliableForUncorrelatedRenderAndCapture.
+    #[test]
+    fn lag_not_reliable_for_uncorrelated_render_and_capture() {
+        const NUM_CHANNELS: usize = 1;
+        const SAMPLE_RATE_HZ: i32 = 48000;
+        let num_bands = num_bands_for_rate(SAMPLE_RATE_HZ);
+        for detect_pre_echo in [true, false] {
+            let mut random_generator = Random::new(42);
+            for down_sampling_factor in UPSTREAM_DOWN_SAMPLING_FACTORS {
+                let mut config = EchoCanceller3Config::default();
+                config.delay.down_sampling_factor = down_sampling_factor;
+                config.delay.num_filters = REFERENCE_NUM_MATCHED_FILTERS;
+                let sub_block_size = BLOCK_SIZE / down_sampling_factor;
+
+                let mut render = Block::new(num_bands, NUM_CHANNELS);
+                let mut capture_data = [0.0f32; BLOCK_SIZE];
+                let capture = &mut capture_data[..sub_block_size];
+                let mut render_delay_buffer =
+                    RenderDelayBuffer::new(config.clone(), SAMPLE_RATE_HZ, NUM_CHANNELS);
+                let mut filter = upstream_matched_filter(sub_block_size, &config, detect_pre_echo);
+
+                // Analyze the correlation between render and capture.
+                for _ in 0..100 {
+                    randomize_sample_vector(&mut random_generator, render.view_mut(0, 0));
+                    randomize_sample_vector(&mut random_generator, capture);
+                    render_delay_buffer.insert(&render);
+                    filter.update(render_delay_buffer.downsampled_render_buffer(), capture, false);
+                }
+
+                // Obtain the best lag estimate and Verify that no lag estimates
+                // are reliable.
+                assert!(
+                    filter.best_lag_estimate().is_none(),
+                    "dsf {down_sampling_factor}, detect pre-echo {detect_pre_echo}"
+                );
+            }
+        }
+    }
+
+    // Port of MatchedFilterTest.LagNotUpdatedForLowLevelRender. As upstream,
+    // render is never inserted into the render delay buffer.
+    #[test]
+    fn lag_not_updated_for_low_level_render_reference() {
+        const NUM_CHANNELS: usize = 1;
+        const SAMPLE_RATE_HZ: i32 = 48000;
+        let num_bands = num_bands_for_rate(SAMPLE_RATE_HZ);
+        for detect_pre_echo in [true, false] {
+            let mut random_generator = Random::new(42);
+            for down_sampling_factor in UPSTREAM_DOWN_SAMPLING_FACTORS {
+                let sub_block_size = BLOCK_SIZE / down_sampling_factor;
+
+                let mut render = Block::new(num_bands, NUM_CHANNELS);
+                let mut capture = vec![vec![0.0f32; BLOCK_SIZE]; 1];
+                let config = EchoCanceller3Config::default();
+                let mut filter = upstream_matched_filter(sub_block_size, &config, detect_pre_echo);
+                let render_delay_buffer = RenderDelayBuffer::new(
+                    EchoCanceller3Config::default(),
+                    SAMPLE_RATE_HZ,
+                    NUM_CHANNELS,
+                );
+                let mut capture_decimator = Decimator::new(down_sampling_factor);
+
+                // Analyze the correlation between render and capture.
+                for _ in 0..100 {
+                    randomize_sample_vector(&mut random_generator, render.view_mut(0, 0));
+                    for render_k in render.view_mut(0, 0).iter_mut() {
+                        *render_k *= 149.0 / 32767.0;
+                    }
+                    capture[0].copy_from_slice(render.view(0, 0));
+                    let mut downsampled_capture_data = [0.0f32; BLOCK_SIZE];
+                    let downsampled_capture = &mut downsampled_capture_data[..sub_block_size];
+                    capture_decimator.decimate(&capture[0], downsampled_capture);
+                    filter.update(
+                        render_delay_buffer.downsampled_render_buffer(),
+                        downsampled_capture,
+                        false,
+                    );
+                }
+
+                // Verify that no lag estimate has been produced.
+                assert!(
+                    filter.best_lag_estimate().is_none(),
+                    "dsf {down_sampling_factor}, detect pre-echo {detect_pre_echo}"
+                );
+            }
+        }
+    }
+
+    /// Returns whether constructing a `MatchedFilter` with these sizes panics,
+    /// for the upstream `MatchedFilterDeathTest` cases.
+    fn construction_panics(
+        sub_block_size: usize,
+        window_size_sub_blocks: usize,
+        detect_pre_echo: bool,
+    ) -> bool {
+        let config = EchoCanceller3Config::default();
+        std::panic::catch_unwind(|| {
+            MatchedFilter::new(
+                ApmDataDumper::new_unique(),
+                detect_optimization(),
+                sub_block_size,
+                window_size_sub_blocks,
+                1,
+                1,
+                150.0,
+                config.delay.delay_estimate_smoothing,
+                config.delay.delay_estimate_smoothing_delay_found,
+                config.delay.delay_candidate_detection_threshold,
+                detect_pre_echo,
+            )
+        })
+        .is_err()
+    }
+
+    // Port of MatchedFilterDeathTest.ZeroWindowSize.
+    #[test]
+    fn zero_window_size_panics() {
+        for detect_pre_echo in [true, false] {
+            assert!(construction_panics(16, 0, detect_pre_echo));
+        }
+    }
+
+    // Port of MatchedFilterDeathTest.DISABLED_BlockSizeMultipleOf4.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    fn block_size_multiple_of_4() {
+        for detect_pre_echo in [true, false] {
+            assert!(construction_panics(15, 1, detect_pre_echo));
+        }
+    }
+
+    // Port of MatchedFilterDeathTest.DISABLED_SubBlockSizeAddsUpToBlockSize.
+    #[test]
+    #[ignore = "Disabled in the reference implementation"]
+    fn sub_block_size_adds_up_to_block_size() {
+        for detect_pre_echo in [true, false] {
+            assert!(construction_panics(12, 1, detect_pre_echo));
         }
     }
 }

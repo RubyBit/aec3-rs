@@ -226,4 +226,122 @@ mod tests {
             assert!((a - b).abs() < 1e-6);
         }
     }
+
+    // Coefficients for a second order Butterworth high-pass filter with cutoff
+    // frequency 100 Hz.
+    const HIGH_PASS_FILTER_COEFFICIENTS: [BiQuadCoefficients; 1] = [BiQuadCoefficients {
+        b: [0.97261, -1.94523, 0.97261],
+        a: [-1.94448, 0.94598],
+    }];
+
+    const TRANSPARENT_COEFFICIENTS: [BiQuadCoefficients; 1] = [BiQuadCoefficients {
+        b: [1.0, 0.0, 0.0],
+        a: [0.0, 0.0],
+    }];
+
+    const BLOCKING_COEFFICIENTS: [BiQuadCoefficients; 1] = [BiQuadCoefficients {
+        b: [0.0, 0.0, 0.0],
+        a: [0.0, 0.0],
+    }];
+
+    const CASCADED_COEFFICIENTS: [BiQuadCoefficients; 2] = [
+        BiQuadCoefficients {
+            b: [-1.0, 0.0, 0.0],
+            a: [0.0, 0.0],
+        },
+        BiQuadCoefficients {
+            b: [0.0, 0.0, -1.0],
+            a: [0.0, 0.0],
+        },
+    ];
+
+    fn create_input_with_increasing_values(vector_length: usize) -> Vec<f32> {
+        (0..vector_length).map(|k| k as f32).collect()
+    }
+
+    // Verifies that the filter applies an effect which removes the input
+    // signal. The test also verifies that the in-place process API call works
+    // as intended.
+    #[test]
+    fn blocking_configuration() {
+        let mut values = create_input_with_increasing_values(1000);
+
+        let mut filter = CascadedBiQuadFilter::from_coefficients(&BLOCKING_COEFFICIENTS);
+        filter.process_in_place(&mut values);
+
+        assert_eq!(vec![0.0f32; 1000], values);
+    }
+
+    // Verifies that the filter is able to form a zero-mean output from a
+    // non-zeromean input signal when coefficients for a high-pass filter are
+    // applied. The test also verifies that the filter works with multiple
+    // biquads.
+    #[test]
+    fn high_pass_configuration() {
+        let mut values = vec![1.0f32; 1000];
+
+        let mut filter = CascadedBiQuadFilter::from_coefficients(&HIGH_PASS_FILTER_COEFFICIENTS);
+        filter.process_in_place(&mut values);
+
+        for &value in &values[values.len() / 2..] {
+            assert!((0.0 - value).abs() <= 1e-2, "value={value}");
+        }
+    }
+
+    // Verifies that the reset functionality works as intended.
+    #[test]
+    fn high_pass_configuration_reset_functionality() {
+        let mut filter = CascadedBiQuadFilter::from_coefficients(&HIGH_PASS_FILTER_COEFFICIENTS);
+
+        let mut values1 = vec![1.0f32; 100];
+        filter.process_in_place(&mut values1);
+
+        filter.reset();
+
+        let mut values2 = vec![1.0f32; 100];
+        filter.process_in_place(&mut values2);
+
+        assert_eq!(values1, values2);
+    }
+
+    // Verifies that the filter is able to produce a transparent effect with no
+    // impact on the data when the proper coefficients are applied. The test
+    // also verifies that the non-in-place process API call works as intended.
+    #[test]
+    fn transparent_configuration() {
+        let input = create_input_with_increasing_values(1000);
+        let mut output = vec![0.0f32; input.len()];
+
+        let mut filter = CascadedBiQuadFilter::from_coefficients(&TRANSPARENT_COEFFICIENTS);
+        filter.process(&input, &mut output);
+
+        assert_eq!(input, output);
+    }
+
+    // Verifies that cascading multiple biquads works as expected.
+    #[test]
+    fn cascaded_configuration() {
+        let input = create_input_with_increasing_values(1000);
+        let mut output = vec![0.0f32; input.len()];
+
+        let mut filter = CascadedBiQuadFilter::from_coefficients(&CASCADED_COEFFICIENTS);
+        filter.process(&input, &mut output);
+
+        // The cascaded biquad is expected to result in a delay of two samples.
+        for (i, (&out, &delayed_in)) in output[2..].iter().zip(&input).enumerate() {
+            assert_eq!(out, delayed_in, "i={}", i + 2);
+        }
+    }
+
+    // Verifies that the check of the lengths for the input and output works for
+    // the non-in-place call.
+    #[test]
+    #[should_panic]
+    fn input_size_check_verification() {
+        let input = create_input_with_increasing_values(10);
+        let mut output = vec![0.0f32; input.len() - 1];
+
+        let mut filter = CascadedBiQuadFilter::from_coefficients(&TRANSPARENT_COEFFICIENTS);
+        filter.process(&input, &mut output);
+    }
 }
