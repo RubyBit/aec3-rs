@@ -6,6 +6,11 @@ pub struct Metrics {
     pub echo_return_loss: f64,
     pub echo_return_loss_enhancement: f64,
     pub delay_ms: i32,
+    /// True when the render delay controller has found an echo path delay
+    /// estimate. While false, `delay_ms` is the render buffer's default
+    /// position rather than a measured echo delay, and cannot be told apart
+    /// from a real estimate of the same value.
+    pub delay_estimated: bool,
     /// Minimum number of consecutive render calls between capture calls.
     pub render_jitter_min: i32,
     /// Maximum number of consecutive render calls between capture calls.
@@ -22,6 +27,7 @@ impl Default for Metrics {
             echo_return_loss: 0.0,
             echo_return_loss_enhancement: 0.0,
             delay_ms: 0,
+            delay_estimated: false,
             render_jitter_min: 0,
             render_jitter_max: 0,
             capture_jitter_min: 0,
@@ -77,4 +83,14 @@ pub trait EchoControlFactory {
         num_render_channels: usize,
         num_capture_channels: usize,
     ) -> Self::Controller;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Metrics;
+
+    #[test]
+    fn default_metrics_have_no_delay_estimate() {
+        assert!(!Metrics::default().delay_estimated);
+    }
 }

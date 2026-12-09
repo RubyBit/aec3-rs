@@ -182,7 +182,7 @@ pub struct EchoCanceller3 {
     capture_blocker: FrameBlocker,
     output_framer: BlockFramer,
     linear_output_framer: Option<BlockFramer>,
-    block_processor: Box<dyn BlockProcessorBackend>,
+    block_processor: Box<dyn BlockProcessorBackend + Send>,
     render_queue_output_frame: Tensor3,
     render_block: Block,
     capture_block: Block,
@@ -300,7 +300,7 @@ impl EchoCanceller3 {
         let render_block = Block::new(num_bands, num_render_channels_to_aec);
         let render_sub_frame =
             allocate_tensor(num_bands, num_render_channels_to_aec, SUB_FRAME_LENGTH);
-        let block_processor: Box<dyn BlockProcessorBackend> = Box::new(BlockProcessor::new(
+        let block_processor: Box<dyn BlockProcessorBackend + Send> = Box::new(BlockProcessor::new(
             config_selector.active_config().clone(),
             sample_rate_hz,
             num_render_channels_to_aec,
@@ -349,7 +349,7 @@ impl EchoCanceller3 {
         sample_rate_hz: i32,
         num_render_channels: usize,
         num_capture_channels: usize,
-        block_processor: Box<dyn BlockProcessorBackend>,
+        block_processor: Box<dyn BlockProcessorBackend + Send>,
     ) -> Self {
         let mut aec3 = Self::new(
             config,
@@ -845,11 +845,18 @@ mod tests {
     use crate::api::control::EchoControl;
     use crate::audio_processing::aec3::aec3_common::BLOCK_SIZE;
     use crate::audio_processing::aec3::block::Block;
-    use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     const NUM_FRAMES_TO_PROCESS: usize = 20;
+
+    /// `EchoCanceller3` must stay `Send` so it can be moved across threads or
+    /// stored in a `static Mutex`. This fails to compile if that regresses.
+    #[test]
+    fn echo_canceller3_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<EchoCanceller3>();
+    }
     const RENDER_PIPELINE_QUEUE_TEST_FRAMES: usize = 30;
     const NUM_FULL_BLOCKS_PER_FRAME: usize = AudioBuffer::SPLIT_BAND_SIZE / BLOCK_SIZE;
     const EXPECTED_BLOCKS_PER_RUN: usize =
@@ -1054,7 +1061,7 @@ mod tests {
                 aec3.process_capture(&mut self.capture_buffer, level_change);
             }
 
-            let recorded = state.borrow();
+            let recorded = state.lock().unwrap();
             assert_eq!(recorded.render_call_count, EXPECTED_BLOCKS_PER_RUN);
             assert_eq!(recorded.capture_calls.len(), EXPECTED_BLOCKS_PER_RUN);
             match variant {
@@ -1112,7 +1119,7 @@ mod tests {
                 aec3.process_capture(&mut self.capture_buffer, false);
             }
 
-            let recorded = state.borrow();
+            let recorded = state.lock().unwrap();
             assert_eq!(recorded.render_call_count, EXPECTED_BLOCKS_PER_RUN);
             match variant {
                 EchoLeakageTestVariant::None => assert!(recorded.leakage_updates.is_empty()),
@@ -1169,7 +1176,7 @@ mod tests {
                 aec3.process_capture(&mut self.capture_buffer, false);
             }
 
-            let recorded = state.borrow();
+            let recorded = state.lock().unwrap();
             assert_eq!(recorded.render_call_count, EXPECTED_BLOCKS_PER_RUN);
             match variant {
                 SaturationTestVariant::None => {
@@ -1310,12 +1317,12 @@ mod tests {
     }
 
     struct RecordingBlockProcessor {
-        shared: Rc<RefCell<RecordingState>>,
+        shared: Arc<Mutex<RecordingState>>,
     }
 
     impl RecordingBlockProcessor {
-        fn new() -> (Self, Rc<RefCell<RecordingState>>) {
-            let shared = Rc::new(RefCell::new(RecordingState::default()));
+        fn new() -> (Self, Arc<Mutex<RecordingState>>) {
+            let shared = Arc::new(Mutex::new(RecordingState::default()));
             (
                 Self {
                     shared: shared.clone(),
@@ -1334,18 +1341,20 @@ mod tests {
             _capture_block: &mut Block,
         ) {
             self.shared
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .capture_calls
                 .push((level_change, saturated_microphone_signal));
         }
 
         fn buffer_render(&mut self, _render_block: &Block) {
-            self.shared.borrow_mut().render_call_count += 1;
+            self.shared.lock().unwrap().render_call_count += 1;
         }
 
         fn update_echo_leakage_status(&mut self, leakage_detected: bool) {
             self.shared
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .leakage_updates
                 .push(leakage_detected);
         }

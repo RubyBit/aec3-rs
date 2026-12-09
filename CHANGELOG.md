@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## UNRELEASED
 
+### Added
+- `Metrics::delay_estimated`: whether the render delay controller has found an
+  echo path delay estimate. Without one, `delay_ms` is just the render buffer's
+  default position. Adding the field breaks code that builds `Metrics` with a
+  struct literal.
+
+### Changed
+- `EchoCanceller3` is now `Send`, so it can be moved across threads or kept in
+  a `static Mutex`.
+
 ## [0.5.0] - 2026-12-05
 
 Brings default behaviour back in line with the WebRTC reference. Four of these
