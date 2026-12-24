@@ -8,12 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## UNRELEASED
 
 ### Added
-- `Metrics::delay_estimated`: whether the render delay controller has found an
-  echo path delay estimate. Without one, `delay_ms` is just the render buffer's
-  default position. Adding the field breaks code that builds `Metrics` with a
-  struct literal.
+- `Metrics::delay_estimated`: whether the internal delay estimator currently has
+  an echo path delay estimate. Without one, `delay_ms` may be the render buffer's
+  default position, come from the caller's delay hint, or be left over from an
+  earlier estimate.
 
 ### Changed
+- Breaking: `Metrics` has a new field and is now `#[non_exhaustive]`. Code
+  outside the crate can no longer build it with a struct literal; start from
+  `Metrics::default()` and set fields instead. Later field additions will not be
+  breaking.
 - `EchoCanceller3` is now `Send`, so it can be moved across threads or kept in
   a `static Mutex`.
 

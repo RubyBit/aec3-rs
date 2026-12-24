@@ -1,15 +1,22 @@
 //! Echo control API definitions ported from `api/echo_control.h`.
 
 /// Metrics exposed by an echo controller.
+///
+/// More fields may be added later. To build one outside this crate, start from
+/// `Metrics::default()` and set the fields you need.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Metrics {
     pub echo_return_loss: f64,
     pub echo_return_loss_enhancement: f64,
     pub delay_ms: i32,
-    /// True when the render delay controller has found an echo path delay
-    /// estimate. While false, `delay_ms` is the render buffer's default
-    /// position rather than a measured echo delay, and cannot be told apart
-    /// from a real estimate of the same value.
+    /// True while the internal delay estimator has a current echo path delay
+    /// estimate. While false, `delay_ms` may be the render buffer's default
+    /// position, come from the caller's delay hint, or be left over from an
+    /// earlier estimate.
+    ///
+    /// Can return to false after a render buffer reset or underrun. Always
+    /// false when `delay.use_external_delay_estimator` is set.
     pub delay_estimated: bool,
     /// Minimum number of consecutive render calls between capture calls.
     pub render_jitter_min: i32,

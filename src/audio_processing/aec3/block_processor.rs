@@ -340,6 +340,7 @@ mod tests {
             }
         }
 
+        assert!(processor.get_metrics().delay_estimated, "{context}");
         let aec_state = processor.echo_remover().aec_state();
         assert!(aec_state.usable_linear_estimate(), "{context}");
         // Same bound as upstream's `Subtractor.Convergence`.
