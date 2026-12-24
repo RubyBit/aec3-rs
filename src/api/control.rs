@@ -1,11 +1,23 @@
 //! Echo control API definitions ported from `api/echo_control.h`.
 
 /// Metrics exposed by an echo controller.
+///
+/// More fields may be added later. To build one outside this crate, start from
+/// `Metrics::default()` and set the fields you need.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Metrics {
     pub echo_return_loss: f64,
     pub echo_return_loss_enhancement: f64,
     pub delay_ms: i32,
+    /// True while the internal delay estimator has a current echo path delay
+    /// estimate. While false, `delay_ms` may be the render buffer's default
+    /// position, come from the caller's delay hint, or be left over from an
+    /// earlier estimate.
+    ///
+    /// Can return to false after a render buffer reset or underrun. Always
+    /// false when `delay.use_external_delay_estimator` is set.
+    pub delay_estimated: bool,
     /// Minimum number of consecutive render calls between capture calls.
     pub render_jitter_min: i32,
     /// Maximum number of consecutive render calls between capture calls.
@@ -22,6 +34,7 @@ impl Default for Metrics {
             echo_return_loss: 0.0,
             echo_return_loss_enhancement: 0.0,
             delay_ms: 0,
+            delay_estimated: false,
             render_jitter_min: 0,
             render_jitter_max: 0,
             capture_jitter_min: 0,
@@ -77,4 +90,14 @@ pub trait EchoControlFactory {
         num_render_channels: usize,
         num_capture_channels: usize,
     ) -> Self::Controller;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Metrics;
+
+    #[test]
+    fn default_metrics_have_no_delay_estimate() {
+        assert!(!Metrics::default().delay_estimated);
+    }
 }

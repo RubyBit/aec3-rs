@@ -207,8 +207,10 @@ impl BlockProcessor {
         if self.capture_properly_started {
             let delay_blocks = self.render_buffer.delay() as i32;
             metrics.delay_ms = delay_blocks * BLOCK_SIZE_MS;
+            metrics.delay_estimated = self.estimated_delay.is_some();
         } else {
             metrics.delay_ms = 0;
+            metrics.delay_estimated = false;
         }
         metrics
     }
@@ -246,6 +248,12 @@ mod tests {
         for rate in [16_000, 32_000, 48_000] {
             run_basic_setup_and_api_call_test(rate, 1);
         }
+    }
+
+    #[test]
+    fn delay_not_estimated_before_any_audio() {
+        let processor = BlockProcessor::new(EchoCanceller3Config::default(), 16_000, 1, 1);
+        assert!(!processor.get_metrics().delay_estimated);
     }
 
     #[test]
@@ -332,6 +340,7 @@ mod tests {
             }
         }
 
+        assert!(processor.get_metrics().delay_estimated, "{context}");
         let aec_state = processor.echo_remover().aec_state();
         assert!(aec_state.usable_linear_estimate(), "{context}");
         // Same bound as upstream's `Subtractor.Convergence`.
